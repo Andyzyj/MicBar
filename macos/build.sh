@@ -24,7 +24,7 @@ plutil -lint "$app/Contents/Info.plist"
 "$stage/MeterTests"
 
 for arch in arm64 x86_64; do
-    "$swiftc" -sdk "$sdk" -target "$arch-apple-macos13.0" -swift-version 5 -O -whole-module-optimization \
+    "$swiftc" -sdk "$sdk" -target "$arch-apple-macos13.0" -swift-version 5 -parse-as-library -O -whole-module-optimization \
         "$src/main.swift" "$src/Meter.swift" "$src/Microphone.swift" "$src/Overlay.swift" \
         -o "$stage/MicBar-$arch"
 done

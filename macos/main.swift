@@ -177,8 +177,13 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
     @objc private func quit() { NSApp.terminate(nil) }
 }
 
-let app = NSApplication.shared
-app.setActivationPolicy(.accessory)
-private let delegate = AppDelegate()
-app.delegate = delegate
-app.run()
+@main
+private enum MicBarApp {
+    @MainActor static func main() {
+        let app = NSApplication.shared
+        app.setActivationPolicy(.accessory)
+        let delegate = AppDelegate()
+        app.delegate = delegate
+        withExtendedLifetime(delegate) { app.run() }
+    }
+}

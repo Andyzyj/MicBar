@@ -10,7 +10,7 @@ private enum InputRoute: Equatable {
     case unavailable
 
     static var current: Self {
-        guard let id = audioUInt32(kAudioObjectSystemObject, kAudioHardwarePropertyDefaultInputDevice) else {
+        guard let id = audioUInt32(AudioObjectID(kAudioObjectSystemObject), kAudioHardwarePropertyDefaultInputDevice) else {
             return .unavailable
         }
         return id == kAudioObjectUnknown ? .missing : .device(id)
