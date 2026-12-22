@@ -1,0 +1,721 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#121719">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'">
+  <title>MicBar · 麦克风电平</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%2398f2ca'/%3E%3Cpath d='M9 15v1a7 7 0 0 0 14 0v-1m-7 8v4m-3 0h6' fill='none' stroke='%23151e1b' stroke-width='2' stroke-linecap='round'/%3E%3Crect x='13' y='5' width='6' height='14' rx='3' fill='%23151e1b'/%3E%3C/svg%3E">
+  <style id="design">
+    :root {
+      color-scheme: dark;
+      --background: #121719;
+      --panel: #1b2326;
+      --line: #303c40;
+      --ink: #f1f6f5;
+      --muted: #aab8ba;
+      --mint: #98f2ca;
+      --amber: #ffca7f;
+      --red: #ffa3a6;
+      font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei UI", sans-serif;
+      font-synthesis: none;
+    }
+
+    *, *::before, *::after { box-sizing: border-box; }
+    [hidden] { display: none !important; }
+    body {
+      min-width: 0;
+      margin: 0;
+      background: radial-gradient(ellipse at 50% 9%, #1d2927 0%, var(--background) 58%) fixed;
+      color: var(--ink);
+    }
+    button, select { font: inherit; }
+    button { cursor: pointer; }
+    button:disabled { cursor: default; }
+    :focus-visible { outline: 2px solid var(--mint); outline-offset: 4px; }
+    svg { display: block; flex: none; }
+
+    .topbar {
+      border-bottom: 1px solid #2a3335;
+      background: #121719ad;
+      padding-inline: max(24px, env(safe-area-inset-left)) max(24px, env(safe-area-inset-right));
+      padding-top: env(safe-area-inset-top);
+    }
+    .topbar-inner {
+      max-width: 1080px;
+      min-height: 69px;
+      margin-inline: auto;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 11px;
+      font-size: 20px;
+      font-weight: 700;
+      letter-spacing: -.035em;
+    }
+    .brand-mark {
+      display: grid;
+      width: 34px;
+      height: 34px;
+      place-items: center;
+      border-radius: 9px;
+      background: var(--mint);
+      color: #15221d;
+    }
+    .source {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      min-height: 44px;
+      color: #c4cfce;
+      text-decoration: none;
+      font-size: 13px;
+    }
+    .source:hover { color: var(--mint); }
+
+    main {
+      width: min(calc(100% - 48px), 776px);
+      margin: 0 auto;
+      padding: clamp(44px, 9vh, 98px) 0 max(32px, env(safe-area-inset-bottom));
+    }
+    h1 {
+      margin: 0;
+      font-size: clamp(36px, 7vw, 60px);
+      line-height: 1.12;
+      letter-spacing: -.045em;
+    }
+    .intro {
+      margin: 15px 0 33px;
+      color: #bdc9c9;
+      font-size: clamp(15px, 2.6vw, 17px);
+      line-height: 1.6;
+    }
+    .card {
+      border: 1px solid #3b484a;
+      border-radius: 21px;
+      background: var(--panel);
+      box-shadow: 0 18px 56px #0003;
+    }
+    .reading { padding: 26px 28px 24px; }
+    .reading-head, .mini-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+    }
+    h2 { margin: 0; font-size: 15px; font-weight: 650; }
+    .status {
+      display: inline-flex;
+      min-height: 29px;
+      align-items: center;
+      gap: 7px;
+      padding: 3px 10px;
+      border: 1px solid #53616380;
+      border-radius: 99px;
+      background: #52605b29;
+      color: #d7e0df;
+      font-size: 12px;
+      font-weight: 650;
+      white-space: nowrap;
+    }
+    .status::before {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: currentColor;
+      content: "";
+    }
+    [data-tone="active"] .status { background: #98f2ca15; border-color: #98f2ca42; color: var(--mint); }
+    [data-tone="warning"] .status { background: #ffca7f14; border-color: #ffca7f45; color: var(--amber); }
+    [data-tone="error"] .status { background: #ffa3a617; border-color: #ffa3a64d; color: var(--red); }
+
+    .gauge {
+      margin-top: 19px;
+      padding: 12px 12px 10px;
+      border: 1px solid #303b3f;
+      border-radius: 12px;
+      background: #101618;
+    }
+    .meter {
+      display: grid;
+      grid-template-columns: repeat(22, minmax(0, 1fr));
+      gap: clamp(2px, .76vw, 6px);
+      height: clamp(34px, 7vw, 62px);
+    }
+    .segment {
+      border: 1px solid #344447;
+      border-radius: 3px;
+      background: #283639;
+    }
+    .segment.lit {
+      border-color: transparent;
+      background: linear-gradient(180deg, #adf8d6, #74d9ae);
+    }
+    .segment.lit:nth-child(n+17) { background: #bdef88; }
+    .segment.lit:nth-child(n+20) { background: #ffca7f; }
+    .segment.lit:nth-child(22) { background: #ff8d91; }
+    [data-tone="warning"] .segment.lit { background: var(--amber); }
+    .scale {
+      display: flex;
+      justify-content: space-between;
+      margin-top: 8px;
+      color: #a1b2b4;
+      font: 11px/1.3 ui-monospace, Consolas, monospace;
+      white-space: nowrap;
+    }
+    .scale span::before {
+      display: block;
+      width: 1px;
+      height: 4px;
+      margin-bottom: 3px;
+      background: #55696c;
+      content: "";
+    }
+    .scale span:not(:first-child)::before { margin-left: 50%; }
+    .scale span:last-child::before { margin-left: auto; }
+    .detail {
+      margin: 14px 0 0;
+      min-height: 22px;
+      color: var(--muted);
+      font-size: 13px;
+      line-height: 1.65;
+      overflow-wrap: anywhere;
+    }
+    [data-tone="warning"] .detail { color: #edd0a5; }
+    [data-tone="error"] .detail { color: #efb1b5; }
+
+    .controls {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) auto;
+      align-items: end;
+      gap: 18px;
+      padding: 21px 28px 24px;
+      border-top: 1px solid var(--line);
+      border-radius: 0 0 20px 20px;
+      background: #171f21;
+    }
+    label {
+      display: block;
+      margin-bottom: 8px;
+      color: #c7d1d1;
+      font-size: 12px;
+      font-weight: 650;
+    }
+    .select-wrap { position: relative; }
+    .select-wrap svg {
+      position: absolute;
+      top: 50%;
+      right: 14px;
+      transform: translateY(-50%);
+      pointer-events: none;
+      color: var(--muted);
+    }
+    select, .primary {
+      min-height: 48px;
+      border-radius: 9px;
+      font-size: 16px;
+    }
+    select {
+      width: 100%;
+      min-width: 0;
+      padding: 0 35px 0 12px;
+      appearance: none;
+      border: 1px solid #455457;
+      background: #1c2628;
+      color: var(--ink);
+      text-overflow: ellipsis;
+    }
+    select:disabled { color: #b1bfc0; opacity: 1; }
+    .primary {
+      min-width: 156px;
+      padding: 0 16px;
+      border: 1px solid transparent;
+      background: var(--mint);
+      color: #12231c;
+      font-weight: 700;
+    }
+    .primary:hover:not(:disabled) { background: #b8f8dd; }
+    .primary[data-running="true"] { border-color: #536563; background: #293634; color: var(--ink); }
+    .primary[data-running="true"]:hover { background: #364844; }
+    .primary:disabled { background: #354643; color: #c6d0cc; }
+
+    .utilities {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: start;
+      column-gap: 14px;
+      margin-top: 11px;
+    }
+    .privacy, .subtle-button {
+      display: inline-flex;
+      min-height: 44px;
+      align-items: center;
+      gap: 8px;
+      font-size: 13px;
+    }
+    .privacy { margin: 0; color: var(--muted); }
+    .privacy svg { color: #94c7b2; }
+    .subtle-button {
+      padding: 0 4px;
+      border: 0;
+      border-radius: 4px;
+      background: transparent;
+      color: #d0ded9;
+    }
+    .subtle-button:hover { color: var(--mint); }
+    .pip-note {
+      margin: 0;
+      color: var(--muted);
+      font-size: 12px;
+      line-height: 1.65;
+      text-align: right;
+    }
+    .pip-note:only-child { padding-top: 12px; }
+    .pip-note[data-error="true"] { color: var(--red); }
+    .license { margin: 20px 0 0; color: #9aabad; font-size: 12px; }
+
+    .mini-page { min-height: 100vh; background: #171f21; }
+    .mini { padding: 9px 11px 12px; }
+    .mini-head { gap: 8px; }
+    .mini .status { padding-left: 8px; padding-right: 8px; }
+    .mini-button {
+      min-height: 34px;
+      padding: 0 10px;
+      border: 1px solid #4a5c5e;
+      border-radius: 6px;
+      background: #263435;
+      color: var(--ink);
+      font-size: 13px;
+      white-space: nowrap;
+    }
+    .mini-button:hover:not(:disabled) { background: #354643; }
+    .mini-button:disabled { color: #a8b5b5; }
+    .mini .meter { height: 24px; gap: 3px; margin-top: 6px; }
+    .mini .segment { border-radius: 2px; }
+
+    @media (max-width: 540px) {
+      .topbar { padding-inline: max(16px, env(safe-area-inset-left)) max(16px, env(safe-area-inset-right)); }
+      .topbar-inner { min-height: 62px; }
+      main { width: auto; margin-inline: max(16px, env(safe-area-inset-left)) max(16px, env(safe-area-inset-right)); }
+      .intro { margin: 11px 0 26px; }
+      .card { border-radius: 16px; }
+      .reading { padding: 17px 15px 16px; }
+      .gauge { margin-top: 14px; padding: 8px 7px; }
+      .detail { margin-top: 10px; }
+      .controls { grid-template-columns: minmax(0, 1fr); gap: 12px; padding: 15px; border-radius: 0 0 15px 15px; }
+      .utilities { display: block; }
+      .pip-note { text-align: left; }
+      .pip-note:only-child { padding-top: 0; }
+      .license { margin-top: 13px; }
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">
+          <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round">
+            <rect x="9" y="3" width="6" height="12" rx="3" fill="currentColor" stroke="none"/>
+            <path d="M6 11v1a6 6 0 0 0 12 0v-1m-6 7v3m-3 0h6"/>
+          </svg>
+        </span>
+        MicBar
+      </div>
+      <a class="source" href="https://github.com/Andyzyj/MicBar" target="_blank" rel="noopener noreferrer">
+        GitHub
+        <svg aria-hidden="true" width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12 12 4m-6 0h6v6"/></svg>
+      </a>
+    </div>
+  </header>
+
+  <main>
+    <h1>麦克风电平</h1>
+    <p class="intro">开始录制前，确认麦克风有声音。</p>
+
+    <section class="card" aria-labelledby="input-heading">
+      <div class="reading" data-tone="neutral">
+        <div class="reading-head">
+          <h2 id="input-heading">实时输入</h2>
+          <span class="status" role="status">未开始</span>
+        </div>
+        <div class="gauge">
+          <div class="meter" role="meter" aria-label="麦克风峰值电平，单位 dBFS" aria-valuemin="-60" aria-valuemax="0" aria-valuenow="-60"></div>
+          <div class="scale" aria-hidden="true"><span>−60</span><span>−45</span><span>−30</span><span>−15</span><span>0 dBFS</span></div>
+        </div>
+        <p class="detail">点击开启，按浏览器提示允许访问麦克风。</p>
+      </div>
+
+      <div class="controls">
+        <div>
+          <label for="device">输入设备</label>
+          <div class="select-wrap">
+            <select id="device" disabled><option value="">跟随系统默认</option></select>
+            <svg aria-hidden="true" width="13" height="9" viewBox="0 0 13 9" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="m2 2 4.5 4.5L11 2"/></svg>
+          </div>
+        </div>
+        <button class="primary" id="capture" type="button">开启麦克风</button>
+      </div>
+    </section>
+
+    <div class="utilities">
+      <p class="privacy">
+        <svg aria-hidden="true" width="16" height="17" viewBox="0 0 16 17" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"><path d="m8 2 5 2v4c0 3.2-2 5.3-5 7-3-1.7-5-3.8-5-7V4l5-2Zm-2 6.4 1.4 1.5 2.7-3"/></svg>
+        音频仅在本机分析，无录制或上传
+      </p>
+      <div>
+        <button class="subtle-button" id="pip" type="button" hidden>
+          <svg aria-hidden="true" width="17" height="15" viewBox="0 0 18 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"><rect x="1.5" y="2.5" width="15" height="11" rx="2"/><rect x="9" y="7" width="5" height="4" rx=".7" fill="currentColor" stroke="none"/></svg>
+          <span>悬浮窗</span>
+        </button>
+        <p class="pip-note" role="status" hidden></p>
+      </div>
+    </div>
+    <p class="license">MIT 许可 · 后台或锁屏时，浏览器可能暂停检测</p>
+    <noscript><p>请开启 JavaScript 以检测麦克风。</p></noscript>
+  </main>
+
+  <template id="mini-template">
+    <div class="mini" data-tone="neutral">
+      <div class="mini-head">
+        <span class="status" role="status"></span>
+        <button class="mini-button" type="button">停止检测</button>
+      </div>
+      <div class="meter" role="meter" aria-label="麦克风峰值电平，单位 dBFS" aria-valuemin="-60" aria-valuemax="0" aria-valuenow="-60"></div>
+    </div>
+  </template>
+
+  <script>
+    const segmentCount = 22;
+    const media = navigator.mediaDevices;
+    const AudioEngine = window.AudioContext || window.webkitAudioContext;
+    const deviceSelect = document.querySelector('#device');
+    const captureButton = document.querySelector('#capture');
+    const detail = document.querySelector('.detail');
+    const pipButton = document.querySelector('#pip');
+    const pipLabel = pipButton.querySelector('span');
+    const pipNote = document.querySelector('.pip-note');
+    const pipApi = window.top === window ? window.documentPictureInPicture : null;
+    const states = {
+      off: ['未开始', 'neutral', '点击开启，按浏览器提示允许访问麦克风。'],
+      connecting: ['连接中', 'neutral', '正在打开麦克风，请留意浏览器的授权提示。'],
+      active: ['有输入', 'active', '检测到麦克风声音。'],
+      weak: ['音量低', 'warning', '试着靠近麦克风说话，或检查系统输入音量。'],
+      silent: ['无输入', 'warning', '请说句话测试，或检查麦克风是否静音。'],
+      muted: ['输入中断', 'warning', '请检查设备或系统麦克风设置。'],
+      paused: ['检测已暂停', 'warning', '返回此页继续检测，或停止后重新开启。'],
+      denied: ['无权限', 'error', '请在浏览器的站点设置中允许麦克风访问，再试一次。'],
+      missing: ['找不到设备', 'error', '请连接麦克风，或切换输入设备后再试。'],
+      disconnected: ['连接已断开', 'error', '请检查麦克风连接和权限，再开启检测。'],
+      busy: ['无法打开设备', 'error', '请检查系统权限，或退出占用麦克风的应用后再试。'],
+      failed: ['检测失败', 'error', '请检查浏览器和系统音频设置后再试。'],
+      insecure: ['无法访问麦克风', 'error', '请使用 HTTPS 或 localhost 打开此页面。'],
+      unsupported: ['浏览器不支持', 'error', '请使用支持 Web Audio 和麦克风访问的浏览器。']
+    };
+    const captureErrors = new Map([
+      ['NotAllowedError', 'denied'], ['PermissionDeniedError', 'denied'], ['SecurityError', 'denied'],
+      ['NotFoundError', 'missing'], ['OverconstrainedError', 'missing'],
+      ['NotReadableError', 'busy'], ['AbortError', 'busy']
+    ]);
+
+    function makeView(root) {
+      const meter = root.querySelector('.meter');
+      const segments = Array.from({ length: segmentCount }, () => {
+        const segment = meter.ownerDocument.createElement('span');
+        segment.className = 'segment';
+        segment.setAttribute('aria-hidden', 'true');
+        return segment;
+      });
+      meter.append(...segments);
+      return { root, meter, segments, status: root.querySelector('.status'), state: '', bars: 0 };
+    }
+
+    const mainView = makeView(document.querySelector('.reading'));
+    let mini = null;
+    let capture = null;
+    let reading = { state: 'off', bars: 0, device: '' };
+    let inputs = [];
+    let canListDevices = false;
+    let selectedDevice = '';
+    let deviceRequest = 0;
+
+    function paint(view, next) {
+      if (view.state !== next.state) {
+        const [label, tone] = states[next.state];
+        view.root.dataset.tone = tone;
+        view.status.textContent = label;
+        view.state = next.state;
+      }
+      if (view.bars !== next.bars) {
+        for (let i = Math.min(view.bars, next.bars); i < Math.max(view.bars, next.bars); i++) {
+          view.segments[i].classList.toggle('lit', i < next.bars);
+        }
+        const level = Math.round(-60 + 60 * next.bars / segmentCount);
+        view.meter.setAttribute('aria-valuenow', level);
+        view.bars = next.bars;
+      }
+    }
+
+    function publish(state, bars = 0, device = '') {
+      if (reading.state === state && reading.bars === bars && reading.device === device) return;
+      if (reading.state !== state || reading.device !== device) {
+        const message = states[state][2];
+        detail.textContent = device ? `${message} 来源：${device}` : message;
+        captureButton.textContent = state === 'connecting' ? '取消' : capture ? '停止检测' : '开启麦克风';
+        captureButton.dataset.running = String(Boolean(capture));
+        deviceSelect.disabled = !canListDevices || state === 'connecting';
+        if (mini) mini.stop.disabled = !capture;
+      }
+      reading = { state, bars, device };
+      paint(mainView, reading);
+      if (mini) paint(mini.view, reading);
+    }
+
+    function stopTracks(stream) {
+      stream?.getTracks().forEach(track => track.stop());
+    }
+
+    function clearTick(session) {
+      if (session.timer !== null) session.timerHost.clearTimeout(session.timer);
+      session.timer = null;
+    }
+
+    function release(session) {
+      clearTick(session);
+      session.source?.disconnect();
+      stopTracks(session.stream);
+      if (session.context.state !== 'closed') session.context.close().catch(() => {});
+    }
+
+    function stopCapture(state = 'off') {
+      const session = capture;
+      capture = null;
+      if (session) release(session);
+      publish(state);
+    }
+
+    function routeKey(devices) {
+      const device = devices.find(input => input.deviceId === 'default') || devices[0];
+      return device && (device.deviceId || device.groupId || device.label)
+        ? JSON.stringify([device.deviceId, device.groupId, device.label])
+        : null;
+    }
+
+    function showDevices(devices) {
+      const previousLabel = deviceSelect.selectedOptions[0]?.textContent;
+      deviceSelect.length = 1;
+      const available = devices.filter(device => device.deviceId && device.deviceId !== 'default');
+      if (selectedDevice && !available.some(device => selectedDevice === device.deviceId)) {
+        const unavailable = new Option(previousLabel || '上次选择的设备', selectedDevice);
+        unavailable.label = `${unavailable.text}（不可用）`;
+        unavailable.disabled = true;
+        deviceSelect.add(unavailable);
+      }
+      available.forEach((device, index) => {
+        deviceSelect.add(new Option(device.label || `麦克风 ${index + 1}`, device.deviceId));
+      });
+      deviceSelect.value = selectedDevice;
+      deviceSelect.disabled = reading.state === 'connecting';
+    }
+
+    async function refreshDevices() {
+      if (!canListDevices) return;
+      const request = ++deviceRequest;
+      const session = capture;
+      const devices = await media.enumerateDevices().catch(() => null);
+      if (!devices || request !== deviceRequest) return;
+      inputs = devices.filter(device => device.kind === 'audioinput');
+      showDevices(inputs);
+      if (!session?.track || capture !== session) return;
+      const identifiable = inputs.some(device => device.deviceId);
+      if (selectedDevice && (!inputs.length || (identifiable && !inputs.some(device => device.deviceId === selectedDevice)))) {
+        stopCapture('disconnected');
+        return;
+      }
+      if (selectedDevice) return;
+      const route = routeKey(inputs);
+      if (route && session.route && route !== session.route) startCapture();
+      else if (!inputs.length) stopCapture('disconnected');
+      else session.route = route;
+    }
+
+    function schedule(session, delay) {
+      session.timerHost = mini?.window || window;
+      session.timer = session.timerHost.setTimeout(() => {
+        session.timer = null;
+        sample(session);
+      }, delay);
+    }
+
+    function sample(session) {
+      if (capture !== session || !session.track) return;
+      if (session.track.readyState === 'ended' || session.context.state === 'closed') {
+        stopCapture('disconnected');
+        return;
+      }
+      if (session.track.muted || session.context.state !== 'running') {
+        session.level = session.activeUntil = session.visibleUntil = 0;
+        publish(session.track.muted ? 'muted' : 'paused', 0, session.track.label);
+        schedule(session, 125);
+        return;
+      }
+
+      const frameTime = session.context.currentTime;
+      const newFrames = Math.ceil((frameTime - session.lastFrameTime) * session.context.sampleRate);
+      const overlapFrames = 256;
+      const firstFrame = Math.max(0, session.samples.length - newFrames - overlapFrames);
+      session.analyser.getFloatTimeDomainData(session.samples);
+      let peak = 0;
+      for (let frame = firstFrame; frame < session.samples.length; frame++) {
+        peak = Math.max(peak, Math.abs(session.samples[frame]));
+      }
+      session.lastFrameTime = frameTime;
+      const now = performance.now();
+      const db = 20 * Math.log10(Math.max(.001, Math.min(1, peak)));
+      const level = (db + 60) * segmentCount / 60;
+      session.level = Math.max(level, session.level - (now - session.lastSample) / 26);
+      session.lastSample = now;
+      if (db >= -42) session.activeUntil = now + 420;
+      if (db > -60) session.visibleUntil = now + 230;
+      const bars = Math.max(Math.ceil(session.level), Number(now < session.visibleUntil));
+      if (bars === 0) session.activeUntil = 0;
+      publish(bars === 0 ? 'silent' : now < session.activeUntil ? 'active' : 'weak', bars, session.track.label);
+      schedule(session, bars ? 32 : session.idleDelay);
+    }
+
+    async function startCapture() {
+      const previous = capture;
+      capture = null;
+      if (previous) release(previous);
+      let context;
+      try {
+        context = new AudioEngine();
+      } catch {
+        publish('failed');
+        return;
+      }
+      const session = { context, timer: null, route: routeKey(inputs), level: 0, activeUntil: 0, visibleUntil: 0, lastSample: performance.now() };
+      capture = session;
+      publish('connecting');
+      context.resume().catch(() => {});
+      const audio = { echoCancellation: false, noiseSuppression: false, autoGainControl: false };
+      if (selectedDevice) audio.deviceId = { exact: selectedDevice };
+      try {
+        const stream = await media.getUserMedia({ audio });
+        if (capture !== session) {
+          stopTracks(stream);
+          return;
+        }
+        session.stream = stream;
+        const [track] = stream.getAudioTracks();
+        if (!track) {
+          stopCapture('missing');
+          return;
+        }
+        session.track = track;
+        session.source = context.createMediaStreamSource(stream);
+        session.analyser = context.createAnalyser();
+        const historyFrames = context.sampleRate * .125;
+        session.analyser.fftSize = Math.min(32768, 2 ** Math.ceil(Math.log2(historyFrames)));
+        session.samples = new Float32Array(session.analyser.fftSize);
+        const historyMs = 1000 * session.samples.length / context.sampleRate;
+        session.idleDelay = Math.min(90, Math.floor(historyMs * .72));
+        session.lastFrameTime = context.currentTime;
+        session.source.connect(session.analyser);
+        track.addEventListener('ended', () => {
+          if (capture === session) stopCapture('disconnected');
+        }, { once: true });
+        canListDevices = typeof media.enumerateDevices === 'function';
+        context.resume().catch(() => {});
+        sample(session);
+        refreshDevices();
+      } catch (error) {
+        if (capture === session) stopCapture(captureErrors.get(error.name) || 'failed');
+      }
+    }
+
+    function moveTimer() {
+      if (!capture?.track) return;
+      clearTick(capture);
+      sample(capture);
+    }
+
+    async function togglePip() {
+      if (mini) {
+        mini.window.close();
+        return;
+      }
+      pipButton.disabled = true;
+      pipNote.hidden = true;
+      let popup;
+      try {
+        popup = await pipApi.requestWindow({ width: 320, height: 108 });
+        const winDocument = popup.document;
+        winDocument.documentElement.lang = 'zh-CN';
+        winDocument.title = 'MicBar';
+        winDocument.head.append(document.querySelector('#design').cloneNode(true));
+        winDocument.body.className = 'mini-page';
+        const fragment = winDocument.importNode(document.querySelector('#mini-template').content, true);
+        const view = makeView(fragment.querySelector('.mini'));
+        const stop = fragment.querySelector('.mini-button');
+        stop.disabled = !capture;
+        stop.addEventListener('click', () => stopCapture());
+        winDocument.body.append(fragment);
+        mini = { window: popup, view, stop };
+        popup.addEventListener('pagehide', () => {
+          mini = null;
+          pipLabel.textContent = '悬浮窗';
+          moveTimer();
+        }, { once: true });
+        paint(view, reading);
+        moveTimer();
+        pipLabel.textContent = '收起悬浮窗';
+      } catch {
+        popup?.close();
+        pipNote.textContent = '无法打开悬浮窗，可以继续在此页查看电平。';
+        pipNote.dataset.error = 'true';
+        pipNote.hidden = false;
+      } finally {
+        pipButton.disabled = false;
+      }
+    }
+
+    if (!window.isSecureContext || !media?.getUserMedia || !AudioEngine) {
+      captureButton.disabled = true;
+      publish(window.isSecureContext ? 'unsupported' : 'insecure');
+    } else {
+      captureButton.addEventListener('click', () => capture ? stopCapture() : startCapture());
+      deviceSelect.addEventListener('change', () => {
+        selectedDevice = deviceSelect.value;
+        if (capture) startCapture();
+      });
+      media.addEventListener?.('devicechange', refreshDevices);
+      window.addEventListener('focus', refreshDevices);
+      document.addEventListener('visibilitychange', () => {
+        if (document.hidden) return;
+        capture?.context.resume().catch(() => {});
+        refreshDevices();
+      });
+      window.addEventListener('pagehide', () => {
+        stopCapture();
+        mini?.window.close();
+      });
+    }
+
+    if (pipApi?.requestWindow) {
+      pipButton.hidden = false;
+      pipButton.addEventListener('click', togglePip);
+    } else {
+      pipNote.textContent = '当前浏览器不支持网页悬浮窗';
+      pipNote.hidden = false;
+    }
+  </script>
+</body>
+</html>
