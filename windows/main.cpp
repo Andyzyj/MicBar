@@ -1,0 +1,384 @@
+#include <windows.h>
+#include <windowsx.h>
+#include <shellapi.h>
+#include <wtsapi32.h>
+#include <strsafe.h>
+#include "monitor.h"
+#include "strip.h"
+
+namespace {
+constexpr wchar_t WindowClass[] = L"MicBar.Overlay";
+constexpr wchar_t InstanceMutex[] = L"Local\\MicBar.Overlay";
+constexpr wchar_t Name[] = L"MicBar";
+constexpr wchar_t Settings[] = L"Software\\MicBar\\Overlay";
+constexpr wchar_t Startup[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+constexpr wchar_t StartupValue[] = L"MicBar.Overlay";
+constexpr wchar_t StartupArgument[] = L"--startup";
+constexpr size_t StartupCommandSize = 261;
+constexpr UINT TrayEvent = WM_APP + 2;
+constexpr UINT ShowBar = WM_APP + 3;
+constexpr int Hotkey = 1;
+enum Command { Toggle = 100, Reset, PassThrough, AutoRun, OpenSound, Exit };
+
+Monitor monitor;
+Strip strip;
+HWND window;
+NOTIFYICONDATAW tray = {};
+HICON activeIcon, inactiveIcon;
+UINT taskbarCreated;
+bool enabled = true;
+bool monitoring, hotkey, locked, suspended, passThrough;
+bool dragging, pressingClose, overClose, menuOpen;
+POINT dragOffset;
+Reading displayed;
+wchar_t device[160];
+
+bool startupCommand(wchar_t (&command)[StartupCommandSize]) {
+    wchar_t path[StartupCommandSize];
+    const DWORD length = GetModuleFileNameW(nullptr, path, ARRAYSIZE(path));
+    return length && length < ARRAYSIZE(path) &&
+           SUCCEEDED(StringCchPrintfW(command, ARRAYSIZE(command), L"\"%s\" %s", path, StartupArgument));
+}
+
+bool startupEnabled() {
+    wchar_t expected[StartupCommandSize], actual[StartupCommandSize];
+    DWORD size = sizeof(actual);
+    return startupCommand(expected) &&
+           RegGetValueW(HKEY_CURRENT_USER, Startup, StartupValue, RRF_RT_REG_SZ, nullptr, actual, &size) == ERROR_SUCCESS &&
+           CompareStringOrdinal(expected, -1, actual, -1, TRUE) == CSTR_EQUAL;
+}
+
+void toggleStartup() {
+    LSTATUS result;
+    if (startupEnabled()) {
+        result = RegDeleteKeyValueW(HKEY_CURRENT_USER, Startup, StartupValue);
+    } else {
+        wchar_t command[StartupCommandSize];
+        result = startupCommand(command)
+            ? RegSetKeyValueW(HKEY_CURRENT_USER, Startup, StartupValue, REG_SZ, command,
+                              static_cast<DWORD>((wcslen(command) + 1) * sizeof(wchar_t)))
+            : ERROR_BAD_PATHNAME;
+    }
+    if (result != ERROR_SUCCESS) {
+        MessageBoxW(window, localized(L"Could not change the startup setting.", L"无法更改开机自启设置。"),
+                    Name, MB_ICONWARNING);
+    }
+}
+
+void updateTray(bool add) {
+    tray.hIcon = enabled ? activeIcon : inactiveIcon;
+    const auto tooltip = enabled
+        ? localized(L"%s · On\nClick to hide. Right-click for menu.%s", L"%s · 已开启\n单击关闭，右键打开菜单%s")
+        : localized(L"%s · Off\nClick to show. Right-click for menu.%s", L"%s · 已关闭\n单击开启，右键打开菜单%s");
+    StringCchPrintfW(tray.szTip, ARRAYSIZE(tray.szTip), tooltip, Name,
+                     hotkey ? L"\nCtrl + Alt + Shift + M" : L"");
+    Shell_NotifyIconW(add ? NIM_ADD : NIM_MODIFY, &tray);
+}
+
+void setPassThrough(bool on) {
+    passThrough = on;
+    const auto style = GetWindowLongPtrW(window, GWL_EXSTYLE);
+    SetWindowLongPtrW(window, GWL_EXSTYLE, on ? style | WS_EX_TRANSPARENT : style & ~WS_EX_TRANSPARENT);
+    overClose = false;
+}
+
+void savePosition() {
+    RECT rect;
+    GetWindowRect(window, &rect);
+    const POINT point = {rect.left, rect.top};
+    RegSetKeyValueW(HKEY_CURRENT_USER, Settings, L"Position", REG_BINARY, &point, sizeof(point));
+}
+
+void place(POINT point, const RECT& work) {
+    const int w = strip.px(Strip::Width), h = strip.px(Strip::Height);
+    if (point.x > work.right - w) point.x = work.right - w;
+    if (point.y > work.bottom - h) point.y = work.bottom - h;
+    if (point.x < work.left) point.x = work.left;
+    if (point.y < work.top) point.y = work.top;
+    SetWindowPos(window, HWND_TOPMOST, point.x, point.y, w, h, SWP_NOACTIVATE);
+}
+
+void position(bool reset) {
+    POINT point = {};
+    DWORD size = sizeof(point);
+    const bool saved = !reset && RegGetValueW(HKEY_CURRENT_USER, Settings, L"Position", RRF_RT_REG_BINARY,
+                                               nullptr, &point, &size) == ERROR_SUCCESS && size == sizeof(point);
+    HMONITOR screen = saved ? MonitorFromPoint(point, MONITOR_DEFAULTTONULL) : nullptr;
+    MONITORINFO info = {};
+    info.cbSize = sizeof(info);
+    GetMonitorInfoW(screen ? screen : MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY), &info);
+    const RECT& work = info.rcWork;
+    if (!screen) {
+        point.x = (work.left + work.right - strip.px(Strip::Width)) / 2;
+        point.y = work.top + strip.px(8);
+    }
+    place(point, work);
+}
+
+void refresh() {
+    if (!monitoring) return;
+    const auto value = monitor.snapshot();
+    if (displayed.status != value.reading.status || wcscmp(device, value.device)) {
+        StringCchCopyW(device, ARRAYSIZE(device), value.device);
+        wchar_t title[240];
+        StringCchPrintfW(title, ARRAYSIZE(title), L"%s · %s · %s", Name, label(value.reading.status),
+                         *device ? device : localized(L"System default input", L"系统默认输入"));
+        SetWindowTextW(window, title);
+    }
+    displayed = value.reading;
+    strip.show(window, displayed, overClose);
+}
+
+void restoreTopmost() {
+    if (!monitoring || menuOpen || dragging || pressingClose) return;
+    RECT bounds;
+    if (!GetWindowRect(window, &bounds)) return;
+    for (HWND above = GetWindow(window, GW_HWNDPREV); above && above != window; above = GetWindow(above, GW_HWNDPREV)) {
+        if (!IsWindowVisible(above) || IsIconic(above)) continue;
+        RECT other, overlap;
+        if (!GetWindowRect(above, &other) || !IntersectRect(&overlap, &bounds, &other)) continue;
+        wchar_t type[32];
+        if (GetClassNameW(above, type, ARRAYSIZE(type)) && wcscmp(type, L"#32768") == 0) return;
+        SetWindowPos(window, HWND_TOPMOST, 0, 0, 0, 0,
+                     SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER);
+        return;
+    }
+}
+
+void synchronize() {
+    const bool run = enabled && !locked && !suspended;
+    if (monitoring == run) return;
+    monitoring = run;
+    monitor.request(run ? Monitor::Mode::On : Monitor::Mode::Off);
+    if (run) {
+        position(false);
+        refresh();
+        ShowWindow(window, SW_SHOWNOACTIVATE);
+        SetTimer(window, 1, 1000, nullptr);
+    } else {
+        KillTimer(window, 1);
+        ShowWindow(window, SW_HIDE);
+        overClose = false;
+        SetWindowTextW(window, Name);
+        displayed = {};
+        *device = 0;
+    }
+}
+
+void setEnabled(bool on) {
+    enabled = on;
+    synchronize();
+    updateTray(false);
+}
+
+void execute(UINT command) {
+    switch (command) {
+        case Toggle: setEnabled(!enabled); break;
+        case Reset:
+            position(true);
+            savePosition();
+            if (!enabled) setEnabled(true);
+            break;
+        case PassThrough: {
+            setPassThrough(!passThrough);
+            const DWORD value = passThrough;
+            RegSetKeyValueW(HKEY_CURRENT_USER, Settings, L"PassThrough", REG_DWORD, &value, sizeof(value));
+            refresh();
+            break;
+        }
+        case AutoRun: toggleStartup(); break;
+        case OpenSound: ShellExecuteW(window, L"open", L"ms-settings:sound", nullptr, nullptr, SW_SHOWNORMAL); break;
+        case Exit: DestroyWindow(window); break;
+    }
+}
+
+void menu(POINT point) {
+    HMENU popup = CreatePopupMenu();
+    if (!popup) return;
+    const auto toggle = enabled ? localized(L"Hide mic bar", L"关闭输入条")
+                                : localized(L"Show mic bar", L"开启输入条");
+    wchar_t title[220];
+    StringCchPrintfW(title, ARRAYSIZE(title), localized(L"Default input  ·  %s", L"默认输入  ·  %s"),
+                     *device ? device : label(displayed.status));
+    if (monitoring) {
+        AppendMenuW(popup, MF_GRAYED, 0, title);
+        AppendMenuW(popup, MF_SEPARATOR, 0, nullptr);
+    }
+    StringCchPrintfW(title, ARRAYSIZE(title), L"%s%s", toggle, hotkey ? L"\tCtrl+Alt+Shift+M" : L"");
+    AppendMenuW(popup, MF_STRING, Toggle, title);
+    AppendMenuW(popup, passThrough ? MF_CHECKED : 0, PassThrough, localized(L"Click-through", L"鼠标穿透"));
+    AppendMenuW(popup, MF_STRING, Reset, localized(L"Move to top of primary screen", L"移回主屏顶部"));
+    AppendMenuW(popup, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(popup, startupEnabled() ? MF_CHECKED : 0, AutoRun, localized(L"Start at sign-in", L"开机自启"));
+    AppendMenuW(popup, MF_STRING, OpenSound, localized(L"System sound settings…", L"系统声音设置…"));
+    AppendMenuW(popup, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(popup, MF_STRING, Exit, localized(L"Exit", L"退出程序"));
+    SetForegroundWindow(window);
+    menuOpen = true;
+    const UINT selected = static_cast<UINT>(
+        TrackPopupMenu(popup, TPM_RETURNCMD | TPM_RIGHTBUTTON, point.x, point.y, 0, window, nullptr));
+    menuOpen = false;
+    DestroyMenu(popup);
+    PostMessageW(window, WM_NULL, 0, 0);
+    execute(selected);
+}
+
+bool onClose(LPARAM mouse) {
+    RECT client;
+    GetClientRect(window, &client);
+    return GET_X_LPARAM(mouse) >= strip.px(Strip::CloseStart) &&
+           PtInRect(&client, {GET_X_LPARAM(mouse), GET_Y_LPARAM(mouse)});
+}
+
+void moveBar() {
+    POINT point;
+    GetCursorPos(&point);
+    MONITORINFO info = {};
+    info.cbSize = sizeof(info);
+    GetMonitorInfoW(MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST), &info);
+    place({point.x - dragOffset.x, point.y - dragOffset.y}, info.rcWork);
+}
+
+LRESULT CALLBACK dispatch(HWND hwnd, UINT message, WPARAM w, LPARAM l) {
+    switch (message) {
+        case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
+        case WM_LBUTTONDOWN:
+            pressingClose = onClose(l);
+            dragging = !pressingClose;
+            dragOffset = {GET_X_LPARAM(l), GET_Y_LPARAM(l)};
+            SetCapture(hwnd);
+            return 0;
+        case WM_MOUSEMOVE: {
+            if (dragging) {
+                moveBar();
+                return 0;
+            }
+            const bool hover = onClose(l);
+            if (overClose != hover) {
+                overClose = hover;
+                if (hover) {
+                    TRACKMOUSEEVENT event = {sizeof(event), TME_LEAVE, hwnd, 0};
+                    TrackMouseEvent(&event);
+                }
+                refresh();
+            }
+            SetCursor(LoadCursorW(nullptr, hover ? IDC_HAND : IDC_SIZEALL));
+            return 0;
+        }
+        case WM_MOUSELEAVE:
+            overClose = false;
+            refresh();
+            return 0;
+        case WM_LBUTTONUP: {
+            const bool close = pressingClose && onClose(l);
+            if (dragging) savePosition();
+            ReleaseCapture();
+            if (close) setEnabled(false);
+            return 0;
+        }
+        case WM_CAPTURECHANGED:
+            dragging = pressingClose = false;
+            return 0;
+        case WM_RBUTTONUP: {
+            POINT point;
+            GetCursorPos(&point);
+            menu(point);
+            return 0;
+        }
+        case WM_HOTKEY: if (w == Hotkey) execute(Toggle); return 0;
+        case TrayEvent:
+            if (l == WM_LBUTTONUP) execute(Toggle);
+            if (l == WM_RBUTTONUP) {
+                POINT point;
+                GetCursorPos(&point);
+                menu(point);
+            }
+            return 0;
+        case ShowBar:
+            if (!enabled) setEnabled(true);
+            else position(false);
+            return 0;
+        case WM_TIMER: restoreTopmost(); refresh(); return 0;
+        case Monitor::Changed: refresh(); return 0;
+        case WM_DPICHANGED: {
+            const RECT& rect = *reinterpret_cast<const RECT*>(l);
+            if (strip.resize(HIWORD(w))) {
+                SetWindowPos(hwnd, HWND_TOPMOST, rect.left, rect.top, strip.px(Strip::Width), strip.px(Strip::Height), SWP_NOACTIVATE);
+                refresh();
+            }
+            return 0;
+        }
+        case WM_DISPLAYCHANGE:
+        case WM_SETTINGCHANGE:
+            if (monitoring && !dragging && (message == WM_DISPLAYCHANGE || w == SPI_SETWORKAREA)) position(false);
+            break;
+        case WM_WTSSESSION_CHANGE:
+            if (w == WTS_SESSION_LOCK || w == WTS_SESSION_UNLOCK) {
+                locked = w == WTS_SESSION_LOCK;
+                synchronize();
+            }
+            return 0;
+        case WM_POWERBROADCAST:
+            if (w == PBT_APMSUSPEND || w == PBT_APMRESUMEAUTOMATIC || w == PBT_APMRESUMESUSPEND) {
+                suspended = w == PBT_APMSUSPEND;
+                synchronize();
+            }
+            return TRUE;
+        case WM_CLOSE: DestroyWindow(hwnd); return 0;
+        case WM_DESTROY:
+            Shell_NotifyIconW(NIM_DELETE, &tray);
+            if (hotkey) UnregisterHotKey(hwnd, Hotkey);
+            WTSUnRegisterSessionNotification(hwnd);
+            PostQuitMessage(0);
+            return 0;
+        default:
+            if (taskbarCreated && message == taskbarCreated) updateTray(true);
+    }
+    return DefWindowProcW(hwnd, message, w, l);
+}
+}
+
+int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR arguments, int) {
+    HANDLE mutex = CreateMutexW(nullptr, FALSE, InstanceMutex);
+    if (!mutex || GetLastError() == ERROR_ALREADY_EXISTS) {
+        const auto existing = FindWindowW(WindowClass, nullptr);
+        if (existing && wcscmp(arguments, StartupArgument) != 0) PostMessageW(existing, ShowBar, 0, 0);
+        if (mutex) CloseHandle(mutex);
+        return existing ? 0 : 1;
+    }
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    WNDCLASSW wc = {};
+    wc.lpfnWndProc = dispatch;
+    wc.hInstance = instance;
+    wc.lpszClassName = WindowClass;
+    if (!RegisterClassW(&wc)) return 1;
+    window = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_NOACTIVATE,
+                             WindowClass, Name, WS_POPUP, 0, 0, Strip::Width, Strip::Height,
+                             nullptr, nullptr, instance, nullptr);
+    if (!window || !strip.resize(GetDpiForWindow(window)) || !monitor.start(window)) return 1;
+    DWORD pass = 0, size = sizeof(pass);
+    RegGetValueW(HKEY_CURRENT_USER, Settings, L"PassThrough", RRF_RT_REG_DWORD, nullptr, &pass, &size);
+    setPassThrough(pass != 0);
+    WTSRegisterSessionNotification(window, NOTIFY_FOR_THIS_SESSION);
+    hotkey = RegisterHotKey(window, Hotkey, MOD_NOREPEAT | MOD_CONTROL | MOD_ALT | MOD_SHIFT, 'M') != FALSE;
+    taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
+    const int iconSize = GetSystemMetrics(SM_CXSMICON);
+    activeIcon = static_cast<HICON>(LoadImageW(instance, MAKEINTRESOURCEW(1), IMAGE_ICON, iconSize, iconSize, LR_SHARED));
+    inactiveIcon = static_cast<HICON>(LoadImageW(instance, MAKEINTRESOURCEW(2), IMAGE_ICON, iconSize, iconSize, LR_SHARED));
+    tray.cbSize = sizeof(tray);
+    tray.hWnd = window;
+    tray.uID = 1;
+    tray.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+    tray.uCallbackMessage = TrayEvent;
+    updateTray(true);
+    synchronize();
+    MSG message;
+    while (GetMessageW(&message, nullptr, 0, 0) > 0) {
+        TranslateMessage(&message);
+        DispatchMessageW(&message);
+    }
+    monitor.stop();
+    strip.release();
+    CloseHandle(mutex);
+    return 0;
+}
