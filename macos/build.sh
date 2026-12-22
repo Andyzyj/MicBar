@@ -31,7 +31,7 @@ done
 
 executable="$app/Contents/MacOS/MicBar"
 xcrun lipo -create "$stage/MicBar-arm64" "$stage/MicBar-x86_64" -output "$executable"
-xcrun lipo -verify_arch arm64 x86_64 "$executable"
+xcrun lipo "$executable" -verify_arch arm64 x86_64
 codesign --force --sign - --timestamp=none "$app"
 codesign --verify --strict "$app"
 
