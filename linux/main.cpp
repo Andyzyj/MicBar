@@ -323,7 +323,7 @@ int main(int argc, char** argv) {
     g_application_add_main_option(api, "show", 0, G_OPTION_FLAG_NONE, G_OPTION_ARG_NONE, "开启输入条", nullptr);
     g_application_add_main_option(api, "hide", 0, G_OPTION_FLAG_NONE, G_OPTION_ARG_NONE, "暂停输入条", nullptr);
     g_application_add_main_option(api, "quit", 0, G_OPTION_FLAG_NONE, G_OPTION_ARG_NONE, "退出 MicBar", nullptr);
-    g_application_add_main_option(api, "startup", 0, G_OPTION_FLAG_HIDDEN, G_OPTION_ARG_NONE, nullptr, nullptr);
+    g_application_add_main_option(api, "startup", 0, G_OPTION_FLAG_HIDDEN, G_OPTION_ARG_NONE, "登录时启动", nullptr);
     g_application_add_main_option(api, "version", 0, G_OPTION_FLAG_NONE, G_OPTION_ARG_NONE, "打印版本号", nullptr);
     g_signal_connect(api, "command-line", G_CALLBACK(command), &app);
     g_signal_connect(api, "handle-local-options", G_CALLBACK(localOptions), nullptr);

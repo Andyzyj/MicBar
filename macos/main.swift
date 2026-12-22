@@ -35,7 +35,9 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         panel.isMovable = true
         panel.minSize = OverlayView.size
         panel.maxSize = OverlayView.size
-        panel.setFrameOrigin(fittedOrigin(for: nil))
+        if !panel.setFrameUsingName("MicBar.Overlay", force: true) {
+            panel.setFrameOrigin(fittedOrigin(for: nil))
+        }
         _ = panel.setFrameAutosaveName("MicBar.Overlay")
         return panel
     }()

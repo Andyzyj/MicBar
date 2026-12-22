@@ -269,6 +269,11 @@ final class MicrophoneMonitor {
         guard case .device(let id) = route else {
             return Reading(status: route == .missing ? .missing : .unavailable)
         }
+        if isMuted {
+            if capture != nil { closeCapture() }
+            nextRetry = 0
+            return Reading(status: .muted)
+        }
 
         if capture == nil, now >= nextRetry {
             capture = AudioCapture(device: id)
@@ -282,10 +287,6 @@ final class MicrophoneMonitor {
             closeCapture()
             nextRetry = now + 1
             return Reading(status: .unavailable)
-        }
-        if isMuted {
-            meter = Meter()
-            return Reading(status: .muted)
         }
         guard samples.receivedAt != nil else { return Reading(status: .connecting) }
         return meter.update(peak: samples.peak, at: now)

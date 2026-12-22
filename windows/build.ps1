@@ -8,8 +8,8 @@ if ($env:VSCMD_ARG_TGT_ARCH -and $env:VSCMD_ARG_TGT_ARCH -ne $Arch) {
     throw "The MSVC environment targets $env:VSCMD_ARG_TGT_ARCH. Set up the developer shell for $Arch first."
 }
 
-$compiler = (Get-Command cl.exe -CommandType Application).Source
-$resourceCompiler = (Get-Command rc.exe -CommandType Application).Source
+$compiler = (Get-Command cl.exe -CommandType Application | Select-Object -First 1).Source
+$resourceCompiler = (Get-Command rc.exe -CommandType Application | Select-Object -First 1).Source
 $compilerFlags = @('/nologo', '/std:c++17', '/permissive-', '/W4', '/WX', '/utf-8', '/O2', '/MT',
                    '/DUNICODE', '/D_UNICODE', '/D_WIN32_WINNT=0x0A00', '/DWINVER=0x0A00')
 $machine = "/MACHINE:$Arch"

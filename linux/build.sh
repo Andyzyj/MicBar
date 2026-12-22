@@ -18,7 +18,7 @@ read -r -a libraries <<< "$libs"
 cxx=${CXX:-g++}
 flags=(-std=c++17 -O2 -Wall -Wextra -Wpedantic)
 
-"$cxx" "${flags[@]}" "$root/linux/meter_test.cpp" -o "$stage/meter_test"
+"$cxx" "${flags[@]}" -UNDEBUG "$root/linux/meter_test.cpp" -o "$stage/meter_test"
 "$stage/meter_test"
 "$cxx" "${flags[@]}" "${includes[@]}" "$root/linux/main.cpp" "$root/linux/audio.cpp" \
     -o "$stage/MicBar" "${libraries[@]}"

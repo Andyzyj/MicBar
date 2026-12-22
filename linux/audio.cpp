@@ -96,9 +96,12 @@ gboolean Audio::maintain(gpointer data) {
         self.retry(State::Unavailable);
     } else if (self.stream) {
         const gint64 age = now - self.lastSample;
-        if (pa_stream_get_state(self.stream) == PA_STREAM_CREATING) {
-            if (age > 5 * Second) self.retry(State::Unavailable);
-        } else if (age > 700 * Millisecond) {
+        const auto state = pa_stream_get_state(self.stream);
+        const bool stalled = state == PA_STREAM_CREATING ||
+                             (state == PA_STREAM_READY && pa_stream_is_suspended(self.stream) == 0);
+        if (age > 5 * Second && stalled) {
+            self.retry(State::Unavailable);
+        } else if (age > 700 * Millisecond && state == PA_STREAM_READY) {
             self.meter = {};
             self.report({State::Unavailable});
         }
@@ -241,6 +244,7 @@ void Audio::streamChanged(pa_stream* stream, void* data) {
     auto& self = *static_cast<Audio*>(data);
     switch (pa_stream_get_state(stream)) {
         case PA_STREAM_READY:
+            self.lastSample = g_get_monotonic_time();
             if (pa_stream_is_suspended(stream) > 0) {
                 self.meter = {};
                 self.report({State::Unavailable});
