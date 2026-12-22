@@ -1,5 +1,7 @@
 # MicBar · 麦克风输入条
 
+**[下载桌面版](https://github.com/Andyzyj/MicBar/releases/latest)**　·　[在线试麦](https://andyzyj.github.io/MicBar/)　·　[看一分钟演示](https://www.bilibili.com/video/BV1xmUrzwEFB/)
+
 有一次我录了很久，才发现自己一直没开麦。于是我做了 MicBar，让麦克风输入条常驻屏幕。录制时瞥一眼，就能看到音量有没有跟着说话的节奏起伏。
 
 MicBar 只在本机计算音量，不保存也不上传音频。桌面版使用系统原生接口，读数不变时跳过重复绘制。
@@ -12,7 +14,7 @@ MicBar 只在本机计算音量，不保存也不上传音频。桌面版使用�
 
 | 系统 | 下载 | 首次运行 |
 | --- | --- | --- |
-| Windows | [x64，适用于 Intel 和 AMD](https://github.com/Andyzyj/MicBar/releases/latest/download/MicBar-Windows-x64.exe) · [ARM64](https://github.com/Andyzyj/MicBar/releases/latest/download/MicBar-Windows-arm64.exe) | 把 `.exe` 放到固定位置，双击运行。 |
+| Windows 10（1703 及以上）或 11 | [x64，适用于 Intel 和 AMD](https://github.com/Andyzyj/MicBar/releases/latest/download/MicBar-Windows-x64.exe) · [ARM64](https://github.com/Andyzyj/MicBar/releases/latest/download/MicBar-Windows-arm64.exe) | 把 `.exe` 放到固定位置，双击运行。 |
 | macOS 13 及以上 | [通用版，支持 Apple 芯片和 Intel](https://github.com/Andyzyj/MicBar/releases/latest/download/MicBar-macOS-universal.zip) | 解压，把 `MicBar.app` 拖进「应用程序」，打开并允许访问麦克风。 |
 | Linux | [x86_64](https://github.com/Andyzyj/MicBar/releases/latest/download/MicBar-Linux-x86_64.tar.gz) · [aarch64](https://github.com/Andyzyj/MicBar/releases/latest/download/MicBar-Linux-aarch64.tar.gz) | 解压后在该目录运行 `./MicBar`。 |
 | 浏览器 | [单文件 HTML](https://github.com/Andyzyj/MicBar/releases/latest/download/MicBar-Web.html) | 用浏览器打开。如果本地文件无法访问麦克风，使用上面的网页版。 |
