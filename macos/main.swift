@@ -4,6 +4,7 @@ import ServiceManagement
 
 @MainActor
 private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+    private static let transparencyKey = "overlayTransparency"
     private let monitor = MicrophoneMonitor()
     private let overlay = OverlayView()
     private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
@@ -16,6 +17,31 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
     private let defaults = UserDefaults.standard
     private var enabled = false
     private var generation: UInt64 = 0
+    private var idleDimmingTask: Task<Void, Never>?
+    private lazy var transparency = OverlayTransparency(
+        mode: TransparencyMode(savedValue: defaults.object(forKey: Self.transparencyKey))
+    )
+
+    private lazy var transparencyItem: NSMenuItem = {
+        let item = NSMenuItem(title: "透明度", action: nil, keyEquivalent: "")
+        let submenu = NSMenu(title: item.title)
+        for mode in TransparencyMode.allCases {
+            let title: String
+            switch mode {
+            case .automatic: title = "自动（无输入 3 秒后变淡）"
+            case .opaque: title = "0%（不透明）"
+            default: title = "\(mode.rawValue)%"
+            }
+            let option = NSMenuItem(title: title, action: #selector(selectTransparency(_:)), keyEquivalent: "")
+            option.target = self
+            option.representedObject = mode.rawValue
+            option.state = mode == transparency.mode ? .on : .off
+            submenu.addItem(option)
+            if mode == .automatic { submenu.addItem(.separator()) }
+        }
+        item.submenu = submenu
+        return item
+    }()
 
     private lazy var panel: NSPanel = {
         let panel = NSPanel(
@@ -44,6 +70,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         overlay.onClose = { [weak self] in self?.setMonitoring(false) }
+        overlay.onHoverChanged = { [weak self] in self?.applyTransparency() }
 
         let button = statusItem.button
         button?.image = NSImage(systemSymbolName: "mic", accessibilityDescription: "MicBar")
@@ -53,7 +80,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         let menu = NSMenu()
         menu.delegate = self
         let quitItem = NSMenuItem(title: "退出 MicBar", action: #selector(quit), keyEquivalent: "q")
-        for item in [inputItem, .separator(), monitorItem, loginItem, privacyItem, .separator(), quitItem] {
+        for item in [inputItem, .separator(), monitorItem, transparencyItem, loginItem, privacyItem, .separator(), quitItem] {
             item.target = self
             menu.addItem(item)
         }
@@ -62,7 +89,10 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
     }
 
     func applicationDidChangeScreenParameters(_ notification: Notification) {
-        if enabled { panel.setFrameOrigin(fittedOrigin(for: panel.frame.origin)) }
+        if enabled {
+            panel.setFrameOrigin(fittedOrigin(for: panel.frame.origin))
+            applyTransparency()
+        }
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -70,11 +100,29 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         return false
     }
 
-    func applicationWillTerminate(_ notification: Notification) { monitor.stop(wait: true) }
+    func applicationWillTerminate(_ notification: Notification) {
+        enabled = false
+        generation &+= 1
+        idleDimmingTask?.cancel()
+        monitor.stop(wait: true)
+    }
 
     func menuWillOpen(_ menu: NSMenu) { refreshLoginItem() }
 
     @objc private func toggleOverlay() { setMonitoring(!enabled) }
+
+    @objc private func selectTransparency(_ sender: NSMenuItem) {
+        guard let value = sender.representedObject as? String,
+              let mode = TransparencyMode(rawValue: value), mode != transparency.mode else { return }
+        transparency.setMode(mode)
+        defaults.set(mode.rawValue, forKey: Self.transparencyKey)
+        for item in transparencyItem.submenu?.items ?? [] where !item.isSeparatorItem {
+            item.state = item === sender ? .on : .off
+        }
+        overlay.setHoverTracking(enabled && mode == .automatic)
+        scheduleIdleDimming()
+        applyTransparency()
+    }
 
     private func setMonitoring(_ value: Bool) {
         enabled = value
@@ -82,8 +130,10 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         let currentGeneration = generation
         defaults.set(value, forKey: "monitoring")
         monitorItem.state = value ? .on : .off
+        overlay.setHoverTracking(value && transparency.mode == .automatic)
 
         guard value else {
+            updateTransparency(for: .connecting)
             monitor.stop()
             panel.orderOut(nil)
             inputItem.title = "监测已暂停"
@@ -93,6 +143,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         }
 
         update(Reading(status: .connecting), device: nil)
+        applyTransparency()
         panel.setFrameOrigin(fittedOrigin(for: panel.frame.origin))
         panel.orderFrontRegardless()
         monitor.start { [weak self] reading, device in
@@ -107,6 +158,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
 
     private func update(_ reading: Reading, device: String?) {
         overlay.update(reading)
+        updateTransparency(for: reading.status)
         let status = reading.status.rawValue
         let detail = device.map { "\($0) · \(status)" } ?? status
         let title = "默认输入 · \(detail)"
@@ -116,6 +168,38 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
             overlay.toolTip = title
         }
         privacyItem.isHidden = reading.status != .denied
+    }
+
+    private func updateTransparency(for status: MeterStatus) {
+        let previousDeadline = transparency.quietDeadline
+        transparency.setStatus(status)
+        if transparency.quietDeadline != previousDeadline {
+            scheduleIdleDimming()
+            applyTransparency()
+        }
+    }
+
+    private func scheduleIdleDimming() {
+        idleDimmingTask?.cancel()
+        guard let deadline = transparency.quietDeadline else {
+            idleDimmingTask = nil
+            return
+        }
+        idleDimmingTask = Task { [weak self] in
+            do {
+                try await Task.sleep(until: deadline, clock: .continuous)
+            } catch {
+                return
+            }
+            guard !Task.isCancelled else { return }
+            self?.applyTransparency()
+        }
+    }
+
+    private func applyTransparency() {
+        guard enabled else { return }
+        let opacity = CGFloat(transparency.opacity(hovering: overlay.isPointerOver))
+        if panel.alphaValue != opacity { panel.alphaValue = opacity }
     }
 
     private func fittedOrigin(for origin: NSPoint?) -> NSPoint {

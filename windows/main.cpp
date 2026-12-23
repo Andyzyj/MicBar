@@ -5,6 +5,7 @@
 #include <strsafe.h>
 #include "monitor.h"
 #include "strip.h"
+#include "transparency.h"
 
 namespace {
 constexpr wchar_t WindowClass[] = L"MicBar.Overlay";
@@ -18,7 +19,21 @@ constexpr size_t StartupCommandSize = 261;
 constexpr UINT TrayEvent = WM_APP + 2;
 constexpr UINT ShowBar = WM_APP + 3;
 constexpr int Hotkey = 1;
-enum Command { Toggle = 100, Reset, PassThrough, AutoRun, OpenSound, Exit };
+constexpr UINT CheckTimer = 1;
+constexpr UINT FadeTimer = 2;
+enum Command { Toggle = 100, Reset, PassThrough, AutoRun, OpenSound, Exit, TransparencyBase };
+struct TransparencyChoice {
+    Transparency mode;
+    const wchar_t* english;
+    const wchar_t* chinese;
+};
+constexpr TransparencyChoice transparencyChoices[] = {
+    {Transparency::Automatic, L"Auto (dim after 3 s of silence)", L"自动（无输入 3 秒后变淡）"},
+    {Transparency::Opaque, L"0% (opaque)", L"0%（不透明）"},
+    {Transparency::Quarter, L"25%", L"25%"},
+    {Transparency::Half, L"50%", L"50%"},
+    {Transparency::ThreeQuarters, L"75%", L"75%"}
+};
 
 Monitor monitor;
 Strip strip;
@@ -28,7 +43,10 @@ HICON activeIcon, inactiveIcon;
 UINT taskbarCreated;
 bool enabled = true;
 bool monitoring, hotkey, locked, suspended, passThrough;
-bool dragging, pressingClose, overClose, menuOpen;
+bool dragging, pressingClose, overBar, overClose, menuOpen;
+Transparency transparency = Transparency::Opaque;
+OverlayFade fade;
+bool fadeTimerArmed;
 POINT dragOffset;
 Reading displayed;
 wchar_t device[160];
@@ -79,7 +97,7 @@ void setPassThrough(bool on) {
     passThrough = on;
     const auto style = GetWindowLongPtrW(window, GWL_EXSTYLE);
     SetWindowLongPtrW(window, GWL_EXSTYLE, on ? style | WS_EX_TRANSPARENT : style & ~WS_EX_TRANSPARENT);
-    overClose = false;
+    overBar = overClose = false;
 }
 
 void savePosition() {
@@ -115,6 +133,11 @@ void position(bool reset) {
     place(point, work);
 }
 
+void cancelFadeTimer() {
+    if (fadeTimerArmed) KillTimer(window, FadeTimer);
+    fadeTimerArmed = false;
+}
+
 void refresh() {
     if (!monitoring) return;
     const auto value = monitor.snapshot();
@@ -126,7 +149,13 @@ void refresh() {
         SetWindowTextW(window, title);
     }
     displayed = value.reading;
-    strip.show(window, displayed, overClose);
+    const auto now = GetTickCount64();
+    const BYTE alpha = fade.update(transparency, displayed.status, overBar, now);
+    const auto deadline = fade.deadline(now);
+    if (!deadline) cancelFadeTimer();
+    else if (!fadeTimerArmed)
+        fadeTimerArmed = SetTimer(window, FadeTimer, static_cast<UINT>(deadline - now), nullptr) != 0;
+    strip.show(window, displayed, overClose, alpha);
 }
 
 void restoreTopmost() {
@@ -154,11 +183,13 @@ void synchronize() {
         position(false);
         refresh();
         ShowWindow(window, SW_SHOWNOACTIVATE);
-        SetTimer(window, 1, 1000, nullptr);
+        SetTimer(window, CheckTimer, 1000, nullptr);
     } else {
-        KillTimer(window, 1);
+        KillTimer(window, CheckTimer);
+        cancelFadeTimer();
+        fade = {};
         ShowWindow(window, SW_HIDE);
-        overClose = false;
+        overBar = overClose = false;
         SetWindowTextW(window, Name);
         displayed = {};
         *device = 0;
@@ -172,6 +203,19 @@ void setEnabled(bool on) {
 }
 
 void execute(UINT command) {
+    if (command >= TransparencyBase && command < TransparencyBase + ARRAYSIZE(transparencyChoices)) {
+        const auto choice = transparencyChoices[command - TransparencyBase].mode;
+        if (transparency == choice) return;
+        transparency = choice;
+        refresh();
+        const DWORD value = static_cast<DWORD>(choice);
+        if (RegSetKeyValueW(HKEY_CURRENT_USER, Settings, L"TransparencyMode", REG_DWORD,
+                            &value, sizeof(value)) != ERROR_SUCCESS) {
+            MessageBoxW(window, localized(L"Could not save transparency.", L"无法保存透明度设置。"),
+                        Name, MB_ICONWARNING);
+        }
+        return;
+    }
     switch (command) {
         case Toggle: setEnabled(!enabled); break;
         case Reset:
@@ -192,6 +236,22 @@ void execute(UINT command) {
     }
 }
 
+void addTransparencyMenu(HMENU parent) {
+    HMENU choices = CreatePopupMenu();
+    if (!choices) return;
+    UINT selected = 0;
+    for (UINT i = 0; i < ARRAYSIZE(transparencyChoices); ++i) {
+        const auto& item = transparencyChoices[i];
+        if (item.mode == transparency) selected = TransparencyBase + i;
+        AppendMenuW(choices, MF_STRING, TransparencyBase + i, localized(item.english, item.chinese));
+        if (item.mode == Transparency::Automatic) AppendMenuW(choices, MF_SEPARATOR, 0, nullptr);
+    }
+    CheckMenuRadioItem(choices, TransparencyBase, TransparencyBase + ARRAYSIZE(transparencyChoices) - 1,
+                       selected, MF_BYCOMMAND);
+    if (!AppendMenuW(parent, MF_POPUP, reinterpret_cast<UINT_PTR>(choices), localized(L"Transparency", L"透明度")))
+        DestroyMenu(choices);
+}
+
 void menu(POINT point) {
     HMENU popup = CreatePopupMenu();
     if (!popup) return;
@@ -206,6 +266,7 @@ void menu(POINT point) {
     }
     StringCchPrintfW(title, ARRAYSIZE(title), L"%s%s", toggle, hotkey ? L"\tCtrl+Alt+Shift+M" : L"");
     AppendMenuW(popup, MF_STRING, Toggle, title);
+    addTransparencyMenu(popup);
     AppendMenuW(popup, passThrough ? MF_CHECKED : 0, PassThrough, localized(L"Click-through", L"鼠标穿透"));
     AppendMenuW(popup, MF_STRING, Reset, localized(L"Move to top of primary screen", L"移回主屏顶部"));
     AppendMenuW(popup, MF_SEPARATOR, 0, nullptr);
@@ -253,20 +314,21 @@ LRESULT CALLBACK dispatch(HWND hwnd, UINT message, WPARAM w, LPARAM l) {
                 moveBar();
                 return 0;
             }
+            const bool entered = !overBar;
+            if (entered) {
+                TRACKMOUSEEVENT event = {sizeof(event), TME_LEAVE, hwnd, 0};
+                overBar = TrackMouseEvent(&event) != FALSE;
+            }
             const bool hover = onClose(l);
-            if (overClose != hover) {
+            if (overClose != hover || (entered && transparency == Transparency::Automatic)) {
                 overClose = hover;
-                if (hover) {
-                    TRACKMOUSEEVENT event = {sizeof(event), TME_LEAVE, hwnd, 0};
-                    TrackMouseEvent(&event);
-                }
                 refresh();
             }
             SetCursor(LoadCursorW(nullptr, hover ? IDC_HAND : IDC_SIZEALL));
             return 0;
         }
         case WM_MOUSELEAVE:
-            overClose = false;
+            overBar = overClose = false;
             refresh();
             return 0;
         case WM_LBUTTONUP: {
@@ -298,7 +360,11 @@ LRESULT CALLBACK dispatch(HWND hwnd, UINT message, WPARAM w, LPARAM l) {
             if (!enabled) setEnabled(true);
             else position(false);
             return 0;
-        case WM_TIMER: restoreTopmost(); refresh(); return 0;
+        case WM_TIMER:
+            if (w == FadeTimer) cancelFadeTimer();
+            else if (w == CheckTimer) restoreTopmost();
+            refresh();
+            return 0;
         case Monitor::Changed: refresh(); return 0;
         case WM_DPICHANGED: {
             const RECT& rect = *reinterpret_cast<const RECT*>(l);
@@ -359,6 +425,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR arguments, int) {
     DWORD pass = 0, size = sizeof(pass);
     RegGetValueW(HKEY_CURRENT_USER, Settings, L"PassThrough", RRF_RT_REG_DWORD, nullptr, &pass, &size);
     setPassThrough(pass != 0);
+    DWORD saved = 0;
+    size = sizeof(saved);
+    if (RegGetValueW(HKEY_CURRENT_USER, Settings, L"TransparencyMode", RRF_RT_REG_DWORD,
+                     nullptr, &saved, &size) == ERROR_SUCCESS && size == sizeof(saved))
+        transparency = savedTransparency(saved);
     WTSRegisterSessionNotification(window, NOTIFY_FOR_THIS_SESSION);
     hotkey = RegisterHotKey(window, Hotkey, MOD_NOREPEAT | MOD_CONTROL | MOD_ALT | MOD_SHIFT, 'M') != FALSE;
     taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");

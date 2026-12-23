@@ -4,8 +4,11 @@
 #include <glib/gstdio.h>
 #include <gtk/gtk.h>
 
+#include <algorithm>
 #include <cstring>
+#include <iterator>
 #include <string>
+#include <string_view>
 
 namespace {
 constexpr char AppId[] = "io.github.andyzyj.MicBar";
@@ -13,6 +16,50 @@ constexpr char Name[] = "麦克风输入条";
 constexpr int Width = 248;
 constexpr int Height = 34;
 constexpr double Pi = 3.141592653589793;
+constexpr guint IdleDelayMs = 3000;
+constexpr double IdleOpacity = 0.35;
+
+enum class Transparency { Automatic = -1, Opaque = 0, Quarter = 25, Half = 50, ThreeQuarters = 75 };
+
+struct TransparencyChoice {
+    Transparency mode;
+    const char* token;
+    const char* label;
+};
+
+constexpr TransparencyChoice TransparencyChoices[] = {
+    {Transparency::Automatic, "auto", "自动（无输入 3 秒后变淡）"},
+    {Transparency::Opaque, "0", "0%（不透明）"},
+    {Transparency::Quarter, "25", "25%"},
+    {Transparency::Half, "50", "50%"},
+    {Transparency::ThreeQuarters, "75", "75%"},
+};
+
+std::string transparencyPath() {
+    return std::string(g_get_user_config_dir()) + "/" + AppId + "/transparency";
+}
+
+Transparency readTransparency() {
+    char* contents = nullptr;
+    gsize size = 0;
+    if (!g_file_get_contents(transparencyPath().c_str(), &contents, &size, nullptr)) return Transparency::Opaque;
+    std::string_view token(contents, size);
+    if (!token.empty() && token.back() == '\n') token.remove_suffix(1);
+    const auto choice = std::find_if(std::begin(TransparencyChoices), std::end(TransparencyChoices),
+                                     [token](const auto& option) { return option.token == token; });
+    g_free(contents);
+    return choice == std::end(TransparencyChoices) ? Transparency::Opaque : choice->mode;
+}
+
+bool saveTransparency(const TransparencyChoice& choice) {
+    const auto path = transparencyPath();
+    const auto contents = std::string(choice.token) + '\n';
+    char* directory = g_path_get_dirname(path.c_str());
+    const bool saved = g_mkdir_with_parents(directory, 0700) == 0 &&
+                       g_file_set_contents(path.c_str(), contents.c_str(), contents.size(), nullptr);
+    g_free(directory);
+    return saved;
+}
 
 const char* label(State state) {
     switch (state) {
@@ -90,6 +137,7 @@ bool setAutostart(bool enable) {
 class App {
 public:
     explicit App(GtkApplication* application) : application(application), audio(publish, this) {}
+    ~App() { g_clear_handle_id(&idleTimer, g_source_remove); }
 
     void show(bool startup) {
         if (window && startup) return;
@@ -103,14 +151,20 @@ public:
 
     void quit() {
         audio.enable(false);
+        g_clear_handle_id(&idleTimer, g_source_remove);
         if (tray) g_clear_object(&tray);
         g_application_quit(G_APPLICATION(application));
     }
 
 private:
     void createWindow() {
+        transparency = readTransparency();
         window = gtk_application_window_new(application);
         gtk_widget_set_app_paintable(window, TRUE);
+        gtk_widget_add_events(window, GDK_ENTER_NOTIFY_MASK | GDK_LEAVE_NOTIFY_MASK);
+        g_signal_connect(window, "enter-notify-event", G_CALLBACK(pointerCrossed), this);
+        g_signal_connect(window, "leave-notify-event", G_CALLBACK(pointerCrossed), this);
+        g_signal_connect_swapped(window, "unmap", G_CALLBACK(clearHover), this);
         auto* screen = gtk_widget_get_screen(window);
         if (auto* visual = gdk_screen_get_rgba_visual(screen)) gtk_widget_set_visual(window, visual);
         auto* frame = GTK_WINDOW(window);
@@ -162,6 +216,7 @@ private:
         g_object_unref(css);
         g_signal_connect_swapped(button, "clicked", G_CALLBACK(toggle), this);
         g_signal_connect(window, "delete-event", G_CALLBACK(close), this);
+        applyOpacity();
     }
 
     void setEnabled(bool on) {
@@ -189,9 +244,49 @@ private:
         return TRUE;
     }
 
+    void applyOpacity() {
+        const double opacity = transparency == Transparency::Automatic
+            ? (idle && !hovered ? IdleOpacity : 1.0)
+            : 1.0 - static_cast<int>(transparency) / 100.0;
+        gtk_widget_set_opacity(window, opacity);
+    }
+
+    void updateTransparency() {
+        if (transparency != Transparency::Automatic || reading.state != State::Silent) {
+            g_clear_handle_id(&idleTimer, g_source_remove);
+            idle = false;
+        } else if (!idleTimer && !idle) {
+            idleTimer = g_timeout_add(IdleDelayMs, idleElapsed, this);
+        }
+        applyOpacity();
+    }
+
+    static gboolean idleElapsed(gpointer data) {
+        auto& self = *static_cast<App*>(data);
+        self.idleTimer = 0;
+        self.idle = true;
+        self.applyOpacity();
+        return G_SOURCE_REMOVE;
+    }
+
+    static gboolean pointerCrossed(GtkWidget*, GdkEventCrossing* event, gpointer data) {
+        auto& self = *static_cast<App*>(data);
+        if (event->detail != GDK_NOTIFY_INFERIOR) self.setHovered(event->type == GDK_ENTER_NOTIFY);
+        return FALSE;
+    }
+
+    void setHovered(bool overBar) {
+        if (overBar == hovered) return;
+        hovered = overBar;
+        if (transparency == Transparency::Automatic && idle) applyOpacity();
+    }
+
+    static void clearHover(App* self) { self->setHovered(false); }
+
     static void publish(void* data, Reading reading, const std::string& device) {
         auto& self = *static_cast<App*>(data);
-        const bool textChanged = self.reading.state != reading.state || self.device != device;
+        const bool stateChanged = self.reading.state != reading.state;
+        const bool textChanged = stateChanged || self.device != device;
         if (textChanged) {
             self.device = device;
             const auto title = std::string("MicBar · ") + label(reading.state);
@@ -204,6 +299,7 @@ private:
             self.reading = reading;
             gtk_widget_queue_draw(self.drawing);
         }
+        if (stateChanged) self.updateTransparency();
     }
 
     static gboolean draw(GtkWidget* widget, cairo_t* cr, gpointer data) {
@@ -253,6 +349,7 @@ private:
         auto* quitItem = gtk_menu_item_new_with_label("退出 MicBar");
         gtk_menu_shell_append(GTK_MENU_SHELL(popup), toggleItem);
         gtk_menu_shell_append(GTK_MENU_SHELL(popup), startup);
+        gtk_menu_shell_append(GTK_MENU_SHELL(popup), transparencyMenu());
         gtk_menu_shell_append(GTK_MENU_SHELL(popup), quitItem);
         g_signal_connect_swapped(toggleItem, "activate", G_CALLBACK(toggle), this);
         g_signal_connect(startup, "toggled", G_CALLBACK(startupToggled), this);
@@ -262,11 +359,47 @@ private:
         return popup;
     }
 
+    GtkWidget* transparencyMenu() {
+        auto* item = gtk_menu_item_new_with_label("透明度");
+        auto* submenu = gtk_menu_new();
+        gtk_menu_item_set_submenu(GTK_MENU_ITEM(item), submenu);
+        GtkRadioMenuItem* group = nullptr;
+        for (gsize i = 0; i < std::size(TransparencyChoices); ++i) {
+            const auto& choice = TransparencyChoices[i];
+            if (choice.mode == Transparency::Opaque) {
+                gtk_menu_shell_append(GTK_MENU_SHELL(submenu), gtk_separator_menu_item_new());
+            }
+            auto* option = gtk_radio_menu_item_new_with_label_from_widget(group, choice.label);
+            group = GTK_RADIO_MENU_ITEM(option);
+            if (choice.mode == transparency) gtk_check_menu_item_set_active(GTK_CHECK_MENU_ITEM(option), TRUE);
+            g_object_set_data(G_OBJECT(option), "transparency-id", GSIZE_TO_POINTER(i + 1));
+            g_signal_connect(option, "toggled", G_CALLBACK(transparencyToggled), this);
+            gtk_menu_shell_append(GTK_MENU_SHELL(submenu), option);
+        }
+        return item;
+    }
+
+    static void transparencyToggled(GtkCheckMenuItem* item, gpointer data) {
+        if (!gtk_check_menu_item_get_active(item)) return;
+        auto& self = *static_cast<App*>(data);
+        const gsize id = GPOINTER_TO_SIZE(g_object_get_data(G_OBJECT(item), "transparency-id"));
+        if (!id || id > std::size(TransparencyChoices)) return;
+        const auto& choice = TransparencyChoices[id - 1];
+        if (choice.mode == self.transparency) return;
+        self.transparency = choice.mode;
+        self.updateTransparency();
+        if (!saveTransparency(choice)) self.warn("无法保存透明度设置。");
+    }
+
     static void startupToggled(GtkCheckMenuItem* item, gpointer data) {
         auto& self = *static_cast<App*>(data);
         if (setAutostart(gtk_check_menu_item_get_active(item))) return;
-        auto* dialog = gtk_message_dialog_new(GTK_WINDOW(self.window), GTK_DIALOG_DESTROY_WITH_PARENT,
-                                             GTK_MESSAGE_WARNING, GTK_BUTTONS_CLOSE, "%s", "无法保存登录启动设置。");
+        self.warn("无法保存登录启动设置。");
+    }
+
+    void warn(const char* message) {
+        auto* dialog = gtk_message_dialog_new(GTK_WINDOW(window), GTK_DIALOG_DESTROY_WITH_PARENT,
+                                             GTK_MESSAGE_WARNING, GTK_BUTTONS_CLOSE, "%s", message);
         g_signal_connect_swapped(dialog, "response", G_CALLBACK(gtk_widget_destroy), dialog);
         gtk_widget_show(dialog);
     }
@@ -295,6 +428,10 @@ private:
     GtkWidget* button = nullptr;
     GtkStatusIcon* tray = nullptr;
     bool enabled = false;
+    Transparency transparency = Transparency::Opaque;
+    guint idleTimer = 0;
+    bool idle = false;
+    bool hovered = false;
     Reading reading{State::Paused};
     std::string device;
     Audio audio;
@@ -311,7 +448,7 @@ gint command(GApplication*, GApplicationCommandLine* commandLine, gpointer data)
 
 gint localOptions(GApplication*, GVariantDict* options, gpointer) {
     if (!g_variant_dict_contains(options, "version")) return -1;
-    g_print("MicBar 1.0.0\n");
+    g_print("MicBar 1.1.0\n");
     return 0;
 }
 }

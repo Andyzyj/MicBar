@@ -20,12 +20,12 @@ cp "$src/Info.plist" "$app/Contents/Info.plist"
 plutil -lint "$app/Contents/Info.plist"
 
 "$swiftc" -sdk "$sdk" -target "$(uname -m)-apple-macos13.0" -swift-version 5 -O \
-    "$src/Meter.swift" "$src/MeterTests.swift" -o "$stage/MeterTests"
+    "$src/Meter.swift" "$src/Transparency.swift" "$src/MeterTests.swift" -o "$stage/MeterTests"
 "$stage/MeterTests"
 
 for arch in arm64 x86_64; do
     "$swiftc" -sdk "$sdk" -target "$arch-apple-macos13.0" -swift-version 5 -parse-as-library -O -whole-module-optimization \
-        "$src/main.swift" "$src/Meter.swift" "$src/Microphone.swift" "$src/Overlay.swift" \
+        "$src/main.swift" "$src/Meter.swift" "$src/Microphone.swift" "$src/Overlay.swift" "$src/Transparency.swift" \
         -o "$stage/MicBar-$arch"
 done
 

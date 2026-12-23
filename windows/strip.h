@@ -63,14 +63,14 @@ public:
         bitmap = nullptr;
     }
 
-    void show(HWND window, Reading next, bool hovering) {
+    void show(HWND window, Reading next, bool hovering, BYTE opacity) {
         if (!dc) return;
         if (filled < 0 || status != next.status || overClose != hovering) {
             status = next.status;
             overClose = hovering;
             drawBase();
             filled = -1;
-        } else if (next.bars == filled) {
+        } else if (next.bars == filled && opacity == alpha) {
             return;
         }
 
@@ -83,7 +83,8 @@ public:
         filled = next.bars;
         POINT source = {};
         SIZE size = {width, height};
-        BLENDFUNCTION blend = {AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+        alpha = opacity;
+        BLENDFUNCTION blend = {AC_SRC_OVER, 0, alpha, AC_SRC_ALPHA};
         if (!UpdateLayeredWindow(window, nullptr, nullptr, &size, dc, &source, 0, &blend, ULW_ALPHA)) filled = -1;
     }
 
@@ -163,6 +164,7 @@ private:
     int width = 0;
     int height = 0;
     int filled = -1;
+    BYTE alpha = 255;
     bool overClose = false;
     Status status = Status::Connecting;
 };

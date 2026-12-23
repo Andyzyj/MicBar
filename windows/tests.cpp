@@ -1,8 +1,51 @@
-#include "meter.h"
+#include "transparency.h"
 #include <assert.h>
 #include <stdio.h>
 
+static void checkTransparency() {
+    using Mode = Transparency;
+    assert(savedTransparency(0) == Mode::Opaque);
+    assert(savedTransparency(4) == Mode::Automatic);
+    assert(savedTransparency(5) == Mode::Opaque);
+    assert(savedTransparency(MAXDWORD) == Mode::Opaque);
+    OverlayFade fade;
+    const struct { Mode mode; BYTE alpha; } fixed[] = {
+        {Mode::Opaque, 255}, {Mode::Quarter, 191}, {Mode::Half, 128}, {Mode::ThreeQuarters, 64}
+    };
+    for (auto item : fixed) {
+        assert(fade.update(item.mode, Status::Silent, false, 0) == item.alpha);
+        assert(fade.update(item.mode, Status::Active, true, 5000) == item.alpha);
+        assert(fade.update(item.mode, Status::Silent, false, 10000) == item.alpha);
+        assert(!fade.deadline(10000));
+    }
+    const auto automatic = Mode::Automatic;
+    assert(fade.update(automatic, Status::Silent, false, 10000) == 255);
+    assert(fade.deadline(10000) == 13000);
+    assert(fade.update(automatic, Status::Silent, false, 12999) == 255);
+    assert(fade.update(automatic, Status::Silent, false, 13000) == 89);
+    assert(!fade.deadline(13000));
+    assert(fade.update(automatic, Status::Silent, true, 13001) == 255);
+    assert(fade.update(automatic, Status::Silent, false, 13002) == 89);
+    ULONGLONG now = 14000;
+    const Status wake[] = {Status::Weak, Status::Active, Status::Muted, Status::ZeroVolume, Status::Missing,
+                           Status::Connecting, Status::Denied, Status::Busy, Status::Unavailable};
+    for (auto status : wake) {
+        assert(fade.update(automatic, status, false, now) == 255);
+        assert(fade.update(automatic, Status::Silent, false, now + 1) == 255);
+        assert(fade.update(automatic, Status::Silent, true, now + 3001) == 255);
+        assert(fade.update(automatic, Status::Silent, false, now + 3002) == 89);
+        now += 4000;
+    }
+    assert(fade.update(Mode::Half, Status::Silent, false, now) == 128);
+    assert(fade.update(automatic, Status::Silent, false, now + 1) == 255);
+    assert(fade.update(automatic, Status::Weak, false, now + 2800) == 255);
+    assert(fade.update(automatic, Status::Silent, false, now + 3001) == 255);
+    assert(fade.update(automatic, Status::Silent, false, now + 6001) == 89);
+    puts("Transparency checks passed.");
+}
+
 int main() {
+    checkTransparency();
     Meter meter;
     const auto live = InputState::Live;
     auto reading = meter.update({live, 0}, 1000);

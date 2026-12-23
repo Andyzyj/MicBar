@@ -60,11 +60,18 @@ final class OverlayView: NSView {
     static let size = NSSize(width: 248, height: 34)
 
     var onClose: (() -> Void)?
+    var onHoverChanged: (() -> Void)?
+
+    var isPointerOver: Bool {
+        guard let window else { return false }
+        return visibleRect.contains(convert(window.mouseLocationOutsideOfEventStream, from: nil))
+    }
 
     private let microphone = NSImageView(frame: NSRect(x: 11, y: 8, width: 17, height: 18))
     private let label = NSTextField(labelWithString: "")
     private let segments = SegmentsView(frame: NSRect(x: 82, y: 11, width: 130, height: 12))
     private let close = NSButton(frame: NSRect(x: 221, y: 4, width: 24, height: 26))
+    private var hoverArea: NSTrackingArea?
 
     init() {
         super.init(frame: NSRect(origin: .zero, size: Self.size))
@@ -96,6 +103,26 @@ final class OverlayView: NSView {
     }
 
     required init?(coder: NSCoder) { nil }
+
+    func setHoverTracking(_ enabled: Bool) {
+        guard enabled != (hoverArea != nil) else { return }
+        if let hoverArea {
+            removeTrackingArea(hoverArea)
+            self.hoverArea = nil
+        } else {
+            let area = NSTrackingArea(
+                rect: .zero,
+                options: [.activeAlways, .inVisibleRect, .mouseEnteredAndExited, .enabledDuringMouseDrag],
+                owner: self,
+                userInfo: nil
+            )
+            addTrackingArea(area)
+            hoverArea = area
+        }
+    }
+
+    override func mouseEntered(with event: NSEvent) { onHoverChanged?() }
+    override func mouseExited(with event: NSEvent) { onHoverChanged?() }
 
     func update(_ reading: Reading) {
         if label.stringValue != reading.status.rawValue {
