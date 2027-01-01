@@ -45,8 +45,10 @@ jobs:
           if-no-files-found: error
 
   macos:
-    runs-on: ${{ inputs.mac_only_intel && 'macos-15-intel' || 'macos-latest' }}
+    runs-on: macos-15-intel
     timeout-minutes: 12
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
