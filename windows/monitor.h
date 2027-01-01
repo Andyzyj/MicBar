@@ -106,9 +106,10 @@ private:
     }
 
     void watchUsage(unsigned session, bool ready) {
+        MicUsageMonitor usageMonitor;
         do {
             const auto now = GetTickCount64();
-            const auto usage = ready ? readMicUsage() : MicUsage::Unknown;
+            const auto usage = ready ? usageMonitor.read() : MicUsage::Unknown;
             if (!publish(session, UsageCheckMs, [&] {
                 latest.usageUpdated = now;
                 const bool changed = latest.usage != usage;

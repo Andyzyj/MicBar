@@ -5,6 +5,7 @@
 #include <endpointvolume.h>
 #include <mmdeviceapi.h>
 #include <mmreg.h>
+#include <new>
 #include <propsys.h>
 #include <wrl/client.h>
 
@@ -39,27 +40,36 @@ public:
     ULONG STDMETHODCALLTYPE Release() override { return static_cast<ULONG>(InterlockedDecrement(&references)); }
     HRESULT STDMETHODCALLTYPE OnDefaultDeviceChanged(EDataFlow flow, ERole role, LPCWSTR) override {
         if (flow == eCapture && role == eConsole) InterlockedIncrement(&device);
+        if (flow == eCapture) InterlockedIncrement(&endpoints);
         return S_OK;
     }
     HRESULT STDMETHODCALLTYPE OnNotify(AUDIO_VOLUME_NOTIFICATION_DATA*) override {
         InterlockedIncrement(&volume);
         return S_OK;
     }
-    HRESULT STDMETHODCALLTYPE OnDeviceStateChanged(LPCWSTR, DWORD) override { return S_OK; }
-    HRESULT STDMETHODCALLTYPE OnDeviceAdded(LPCWSTR) override { return S_OK; }
-    HRESULT STDMETHODCALLTYPE OnDeviceRemoved(LPCWSTR) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE OnDeviceStateChanged(LPCWSTR, DWORD) override { return endpointsChanged(); }
+    HRESULT STDMETHODCALLTYPE OnDeviceAdded(LPCWSTR) override { return endpointsChanged(); }
+    HRESULT STDMETHODCALLTYPE OnDeviceRemoved(LPCWSTR) override { return endpointsChanged(); }
     HRESULT STDMETHODCALLTYPE OnPropertyValueChanged(LPCWSTR, const PROPERTYKEY) override { return S_OK; }
 
     LONG deviceRevision() { return InterlockedCompareExchange(&device, 0, 0); }
     LONG volumeRevision() { return InterlockedCompareExchange(&volume, 0, 0); }
+    LONG endpointRevision() { return InterlockedCompareExchange(&endpoints, 0, 0); }
 
 private:
+    HRESULT endpointsChanged() {
+        InterlockedIncrement(&endpoints);
+        return S_OK;
+    }
+
     LONG references = 1;
     LONG device = 0;
     LONG volume = 0;
+    LONG endpoints = 0;
 };
 
 AudioEvents events;
+AudioEvents usageEvents;
 
 template <class T>
 void release(T*& value) {
@@ -76,24 +86,6 @@ HRESULT activate(IMMDevice* device, T** value) {
 
 HRESULT createDeviceEnumerator(IMMDeviceEnumerator** enumerator) {
     return CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(enumerator));
-}
-
-MicUsage endpointUsage(IMMDeviceCollection* devices, UINT index) {
-    ComPtr<IMMDevice> device;
-    ComPtr<IAudioSessionManager2> manager;
-    ComPtr<IAudioSessionEnumerator> sessions;
-    int count = 0;
-    if (FAILED(devices->Item(index, &device)) ||
-        FAILED(activate(device.Get(), manager.GetAddressOf())) ||
-        FAILED(manager->GetSessionEnumerator(&sessions)) ||
-        FAILED(sessions->GetCount(&count))) return MicUsage::Unknown;
-
-    return combinedUsage(count, [&](int i) {
-        ComPtr<IAudioSessionControl> control;
-        ComPtr<IAudioSessionControl2> session;
-        if (FAILED(sessions->GetSession(i, &control)) || FAILED(control.As(&session))) return MicUsage::Unknown;
-        return captureSessionUsage(*session.Get());
-    });
 }
 
 template <class T, int Center, unsigned Divisor>
@@ -180,15 +172,63 @@ InputState stateFor(HRESULT result) {
 }
 }
 
-MicUsage readMicUsage() {
-    ComPtr<IMMDeviceEnumerator> enumerator;
+MicUsageMonitor::~MicUsageMonitor() {
+    reset();
+}
+
+void MicUsageMonitor::reset() {
+    if (watching_) enumerator_->UnregisterEndpointNotificationCallback(&usageEvents);
+    watching_ = false;
+    for (UINT i = 0; i < count_; ++i) release(managers_[i]);
+    delete[] managers_;
+    managers_ = nullptr;
+    count_ = 0;
+    release(enumerator_);
+    nextRefresh_ = 0;
+}
+
+bool MicUsageMonitor::refresh() {
+    reset();
+    revision_ = usageEvents.endpointRevision();
+    if (FAILED(createDeviceEnumerator(&enumerator_))) return false;
+    watching_ = SUCCEEDED(enumerator_->RegisterEndpointNotificationCallback(&usageEvents));
     ComPtr<IMMDeviceCollection> devices;
     UINT count = 0;
-    if (FAILED(createDeviceEnumerator(enumerator.GetAddressOf())) ||
-        FAILED(enumerator->EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE, &devices)) ||
-        FAILED(devices->GetCount(&count))) return MicUsage::Unknown;
+    if (FAILED(enumerator_->EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE, &devices)) ||
+        FAILED(devices->GetCount(&count))) return false;
 
-    return combinedUsage(count, [&](UINT i) { return endpointUsage(devices.Get(), i); });
+    managers_ = new (std::nothrow) IAudioSessionManager2*[count]{};
+    if (!managers_) return false;
+    count_ = count;
+    for (UINT i = 0; i < count_; ++i) {
+        ComPtr<IMMDevice> device;
+        if (SUCCEEDED(devices->Item(i, &device))) activate(device.Get(), &managers_[i]);
+    }
+    nextRefresh_ = GetTickCount64() + (watching_ ? SafetyRefreshMs : RetryMs);
+    return true;
+}
+
+MicUsage MicUsageMonitor::readEndpoint(IAudioSessionManager2* manager) {
+    ComPtr<IAudioSessionEnumerator> sessions;
+    int count = 0;
+    if (!manager || FAILED(manager->GetSessionEnumerator(&sessions)) || FAILED(sessions->GetCount(&count))) {
+        nextRefresh_ = 0;
+        return MicUsage::Unknown;
+    }
+
+    return combinedUsage(count, [&](int i) {
+        ComPtr<IAudioSessionControl> control;
+        ComPtr<IAudioSessionControl2> session;
+        if (FAILED(sessions->GetSession(i, &control)) || FAILED(control.As(&session))) return MicUsage::Unknown;
+        return captureSessionUsage(*session.Get());
+    });
+}
+
+MicUsage MicUsageMonitor::read() {
+    if (GetTickCount64() >= nextRefresh_ || revision_ != usageEvents.endpointRevision()) {
+        if (!refresh()) return MicUsage::Unknown;
+    }
+    return combinedUsage(count_, [&](UINT i) { return readEndpoint(managers_[i]); });
 }
 
 HRESULT setDefaultMute(bool muted) {

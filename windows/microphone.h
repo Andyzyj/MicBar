@@ -7,9 +7,32 @@ struct IMMDeviceEnumerator;
 struct IAudioClient;
 struct IAudioCaptureClient;
 struct IAudioEndpointVolume;
+struct IAudioSessionManager2;
 
 enum class MicUsage { Unknown, Idle, InUse };
-MicUsage readMicUsage();
+
+class MicUsageMonitor {
+public:
+    MicUsageMonitor() = default;
+    ~MicUsageMonitor();
+    MicUsageMonitor(const MicUsageMonitor&) = delete;
+    MicUsageMonitor& operator=(const MicUsageMonitor&) = delete;
+
+    MicUsage read();
+
+private:
+    void reset();
+    bool refresh();
+    MicUsage readEndpoint(IAudioSessionManager2* manager);
+
+    IMMDeviceEnumerator* enumerator_ = nullptr;
+    IAudioSessionManager2** managers_ = nullptr;
+    UINT count_ = 0;
+    bool watching_ = false;
+    LONG revision_ = 0;
+    ULONGLONG nextRefresh_ = 0;
+};
+
 HRESULT setDefaultMute(bool muted);
 
 template <class Volume>
