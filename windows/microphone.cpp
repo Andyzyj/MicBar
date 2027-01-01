@@ -231,7 +231,7 @@ MicUsage MicUsageMonitor::read() {
     return combinedUsage(count_, [&](UINT i) { return readEndpoint(managers_[i]); });
 }
 
-HRESULT setDefaultMute(bool muted) {
+HRESULT setDefaultMute(const wchar_t* expected, bool muted) {
     ComPtr<IMMDeviceEnumerator> enumerator;
     HRESULT result = createDeviceEnumerator(enumerator.GetAddressOf());
     if (FAILED(result)) return result;
@@ -241,7 +241,11 @@ HRESULT setDefaultMute(bool muted) {
     ComPtr<IAudioEndpointVolume> volume;
     result = activate(device.Get(), volume.GetAddressOf());
     if (FAILED(result)) return result;
-    return setEndpointMute(*volume.Get(), muted);
+    wchar_t* actual = nullptr;
+    result = device->GetId(&actual);
+    if (SUCCEEDED(result)) result = setEndpointMute(*volume.Get(), expected, actual, muted);
+    CoTaskMemFree(actual);
+    return result;
 }
 
 MicInput::~MicInput() {
@@ -262,8 +266,7 @@ void MicInput::closeStream() {
     release(capture_);
     release(client_);
     release(volume_);
-    CoTaskMemFree(endpointId_);
-    endpointId_ = nullptr;
+    sample_.endpoint.reset();
 }
 
 HRESULT MicInput::openStream(IMMDevice* device) {
@@ -309,9 +312,9 @@ HRESULT MicInput::refreshDevice() {
 
     wchar_t* id = nullptr;
     result = device->GetId(&id);
-    if (SUCCEEDED(result) && (!endpointId_ || lstrcmpW(id, endpointId_) != 0)) {
+    if (SUCCEEDED(result) && (!sample_.endpoint || wcscmp(id, sample_.endpoint.get()) != 0)) {
         closeStream();
-        endpointId_ = id;
+        sample_.endpoint.reset(id, CoTaskMemFree);
         id = nullptr;
         readFriendlyName(device, sample_.device);
         result = openStream(device);

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <windows.h>
+#include <memory>
 
 struct IMMDevice;
 struct IMMDeviceEnumerator;
@@ -33,10 +34,12 @@ private:
     ULONGLONG nextRefresh_ = 0;
 };
 
-HRESULT setDefaultMute(bool muted);
+using EndpointId = std::shared_ptr<const wchar_t>;
+HRESULT setDefaultMute(const wchar_t* expected, bool muted);
 
 template <class Volume>
-HRESULT setEndpointMute(Volume& volume, bool muted) {
+HRESULT setEndpointMute(Volume& volume, const wchar_t* expected, const wchar_t* actual, bool muted) {
+    if (!expected || !actual || !*expected || wcscmp(expected, actual) != 0) return HRESULT_FROM_WIN32(ERROR_RETRY);
     BOOL current = FALSE;
     const HRESULT result = volume.GetMute(&current);
     if (FAILED(result) || (current != FALSE) == muted) return result;
@@ -50,6 +53,7 @@ struct InputSample {
     float peak;
     wchar_t device[160] = {};
     bool newStream = false;
+    EndpointId endpoint;
 };
 
 class MicInput {
@@ -74,7 +78,6 @@ private:
     IAudioClient* client_ = nullptr;
     IAudioCaptureClient* capture_ = nullptr;
     IAudioEndpointVolume* volume_ = nullptr;
-    wchar_t* endpointId_ = nullptr;
     float (*packetPeak_)(const BYTE*, size_t) = nullptr;
     UINT16 channels_ = 0;
     UINT32 bufferFrames_ = 0;

@@ -16,6 +16,11 @@ struct AudioStatus {
     MuteControl muteControl = MuteControl::Unavailable;
 };
 
+struct MuteTarget {
+    uint64_t revision;
+    bool muted;
+};
+
 class Audio {
 public:
     using Publish = void (*)(void*, AudioStatus, const std::string&);
@@ -23,7 +28,8 @@ public:
     Audio(Publish publish, void* receiver);
     ~Audio();
     void enable(bool on);
-    void toggleMute();
+    MuteTarget muteTarget() const;
+    void setMute(MuteTarget target);
 
 private:
     struct Source {
@@ -88,6 +94,7 @@ private:
     bool watchingUsage = false;
     bool otherAppActive = false;
     UsageQuery usage;
+    uint64_t muteRevision = 0;
     MuteRequest muteRequest;
     Source source;
     Source candidate;

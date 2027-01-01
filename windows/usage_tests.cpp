@@ -91,16 +91,21 @@ struct TestVolume {
 
 static void checkMute() {
     TestVolume volume;
-    assert(setEndpointMute(volume, true) == S_OK && volume.muted && volume.writes == 1);
-    assert(setEndpointMute(volume, true) == S_OK && volume.muted && volume.writes == 1);
-    assert(setEndpointMute(volume, false) == S_OK && !volume.muted && volume.writes == 2);
+    assert(setEndpointMute(volume, L"input-a", L"input-a", true) == S_OK && volume.muted && volume.writes == 1);
+    assert(setEndpointMute(volume, L"input-a", L"input-a", true) == S_OK && volume.muted && volume.writes == 1);
+    assert(setEndpointMute(volume, L"input-a", L"input-a", false) == S_OK && !volume.muted && volume.writes == 2);
     volume.muted = TRUE;
-    assert(setEndpointMute(volume, true) == S_OK && volume.muted && volume.writes == 2);
+    assert(FAILED(setEndpointMute(volume, L"input-a", L"input-b", false)));
+    assert(FAILED(setEndpointMute(volume, nullptr, L"input-b", false)));
+    assert(FAILED(setEndpointMute(volume, L"input-a", nullptr, false)));
+    assert(FAILED(setEndpointMute(volume, L"", L"", false)));
+    assert(volume.muted && volume.writes == 2);
+    assert(setEndpointMute(volume, L"input-a", L"input-a", true) == S_OK && volume.muted && volume.writes == 2);
     volume.readResult = E_ACCESSDENIED;
-    assert(setEndpointMute(volume, false) == E_ACCESSDENIED && volume.muted && volume.writes == 2);
+    assert(setEndpointMute(volume, L"input-a", L"input-a", false) == E_ACCESSDENIED && volume.muted && volume.writes == 2);
     volume.readResult = S_OK;
     volume.writeResult = E_FAIL;
-    assert(setEndpointMute(volume, false) == E_FAIL && volume.muted && volume.writes == 3);
+    assert(setEndpointMute(volume, L"input-a", L"input-a", false) == E_FAIL && volume.muted && volume.writes == 3);
 }
 
 int main() {

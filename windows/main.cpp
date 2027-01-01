@@ -52,6 +52,7 @@ Part pressed = Part::None;
 Part hovered = Part::None;
 bool menuOpen;
 bool muteOnRelease;
+EndpointId displayedEndpoint, pressedEndpoint;
 Transparency transparency = Transparency::Opaque;
 OverlayFade fade;
 bool fadeTimerArmed;
@@ -184,6 +185,7 @@ void refresh() {
         SetWindowTextW(window, title);
     }
     displayed = value.reading;
+    displayedEndpoint = value.endpoint;
     const auto now = GetTickCount64();
     const BYTE alpha = fade.update(transparency, displayed.status, usage, hovered != Part::None, now);
     const auto deadline = fade.deadline(now);
@@ -229,6 +231,8 @@ void synchronize() {
         hovered = pressed = Part::None;
         SetWindowTextW(window, Name);
         displayed = {};
+        displayedEndpoint.reset();
+        pressedEndpoint.reset();
         usage = MicUsage::Unknown;
         *device = 0;
     }
@@ -251,11 +255,12 @@ bool canChangeMute() {
     }
 }
 
-void changeMute(bool muted) {
+void changeMute(const EndpointId& target, bool muted) {
     if (!monitoring) return;
     HRESULT result = E_FAIL;
-    if (canChangeMute() && SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED))) {
-        result = setDefaultMute(muted);
+    if (target && target == displayedEndpoint && canChangeMute() &&
+        SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED))) {
+        result = setDefaultMute(target.get(), muted);
         CoUninitialize();
     }
     if (FAILED(result)) {
@@ -264,7 +269,7 @@ void changeMute(bool muted) {
     }
 }
 
-void execute(UINT command) {
+void execute(UINT command, const EndpointId& target = {}) {
     if (command >= TransparencyBase && command < TransparencyBase + ARRAYSIZE(transparencyChoices)) {
         const auto choice = transparencyChoices[command - TransparencyBase].mode;
         if (transparency == choice) return;
@@ -280,8 +285,8 @@ void execute(UINT command) {
     }
     switch (command) {
         case Toggle: setEnabled(!enabled); break;
-        case Mute: changeMute(true); break;
-        case Unmute: changeMute(false); break;
+        case Mute: changeMute(target, true); break;
+        case Unmute: changeMute(target, false); break;
         case Reset:
             position(true);
             savePosition();
@@ -317,6 +322,7 @@ void addTransparencyMenu(HMENU parent) {
 }
 
 void menu(POINT point) {
+    const auto target = displayedEndpoint;
     HMENU popup = CreatePopupMenu();
     if (!popup) return;
     const auto toggle = enabled ? localized(L"Hide mic bar", L"关闭输入条")
@@ -351,7 +357,7 @@ void menu(POINT point) {
     menuOpen = false;
     DestroyMenu(popup);
     PostMessageW(window, WM_NULL, 0, 0);
-    execute(selected);
+    execute(selected, target);
 }
 
 Part partAt(HWND hwnd, LPARAM mouse) {
@@ -374,6 +380,7 @@ LRESULT CALLBACK pointerEvents(HWND hwnd, UINT message, WPARAM w, LPARAM l) {
         case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
         case WM_LBUTTONDOWN:
             pressed = partAt(hwnd, l);
+            pressedEndpoint = pressed == Part::Microphone && canChangeMute() ? displayedEndpoint : nullptr;
             muteOnRelease = displayed.status != Status::Muted;
             dragOffset = {GET_X_LPARAM(l), GET_Y_LPARAM(l)};
             SetCapture(hwnd);
@@ -401,14 +408,16 @@ LRESULT CALLBACK pointerEvents(HWND hwnd, UINT message, WPARAM w, LPARAM l) {
             return 0;
         case WM_LBUTTONUP: {
             const auto action = pressed == partAt(hwnd, l) ? pressed : Part::None;
+            const auto target = pressedEndpoint;
             if (pressed == Part::Body) savePosition();
             ReleaseCapture();
             if (action == Part::Close) setEnabled(false);
-            if (action == Part::Microphone) changeMute(muteOnRelease);
+            if (action == Part::Microphone) changeMute(target, muteOnRelease);
             return 0;
         }
         case WM_CAPTURECHANGED:
             pressed = Part::None;
+            pressedEndpoint.reset();
             return 0;
         case WM_RBUTTONUP: {
             POINT point;

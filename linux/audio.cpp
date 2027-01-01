@@ -85,6 +85,7 @@ void Audio::disconnect() {
         pa_context_unref(context);
         context = nullptr;
     }
+    ++muteRevision;
     source = {};
     candidate = {};
     muteRequest = {};
@@ -284,10 +285,14 @@ MuteControl Audio::muteControl() const {
     return source.state == State::Muted ? MuteControl::Unmute : MuteControl::Mute;
 }
 
-void Audio::toggleMute() {
-    if (source.state == State::Missing || muteRequest.index != PA_INVALID_INDEX) return;
+MuteTarget Audio::muteTarget() const {
+    return {muteRevision, source.state != State::Muted};
+}
+
+void Audio::setMute(MuteTarget target) {
+    if (target.revision != muteRevision || source.state == State::Missing || muteRequest.index != PA_INVALID_INDEX) return;
     muteErrorUntil = 0;
-    muteRequest = {source.index, source.state != State::Muted};
+    muteRequest = {source.index, target.muted};
     report(lastReading);
     refresh();
 }
@@ -306,6 +311,7 @@ void Audio::selectSource() {
         return;
     }
     const bool switched = source.index != candidate.index || source.name != candidate.name;
+    if (switched || source.state != candidate.state) ++muteRevision;
     if (switched) muteErrorUntil = 0;
     if (muteRequest.index != PA_INVALID_INDEX) {
         const bool sameMic = !switched && candidate.index == muteRequest.index && candidate.state != State::Missing;

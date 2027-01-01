@@ -6,6 +6,7 @@
 struct Snapshot {
     Reading reading;
     wchar_t device[160] = {};
+    EndpointId endpoint;
     ULONGLONG updated = 0;
     MicUsage usage = MicUsage::Unknown;
     ULONGLONG usageUpdated = 0;
@@ -95,9 +96,11 @@ private:
             const auto reading = meter.update(sample, now);
             if (!publish(session, Meter::delay(reading.status), [&] {
                 latest.updated = now;
-                const bool changed = latest.reading != reading || wcscmp(latest.device, sample.device) != 0;
+                const bool changed = latest.reading != reading || latest.endpoint != sample.endpoint ||
+                                     wcscmp(latest.device, sample.device) != 0;
                 if (changed) {
                     latest.reading = reading;
+                    latest.endpoint = sample.endpoint;
                     wcscpy_s(latest.device, sample.device);
                 }
                 return changed;

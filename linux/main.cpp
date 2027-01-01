@@ -8,6 +8,7 @@
 #include <cstring>
 #include <initializer_list>
 #include <iterator>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -317,6 +318,7 @@ private:
         gtk_widget_set_halign(muteButton, GTK_ALIGN_START);
         g_signal_connect(muteButton, "draw", G_CALLBACK(drawMicrophone), this);
         g_signal_connect(muteButton, "button-press-event", G_CALLBACK(press), this);
+        g_signal_connect_swapped(muteButton, "activate", G_CALLBACK(prepareMute), this);
         g_signal_connect_swapped(muteButton, "clicked", G_CALLBACK(toggleMute), this);
         button = gtk_button_new();
         gtk_widget_set_size_request(button, 22, 22);
@@ -360,7 +362,13 @@ private:
 
     static void toggle(App* self) { self->setEnabled(!self->enabled); }
 
-    static void toggleMute(App* self) { self->audio.toggleMute(); }
+    static void prepareMute(App* self) { self->pressedMuteTarget = self->audio.muteTarget(); }
+
+    static void toggleMute(App* self) {
+        const auto target = self->pressedMuteTarget.value_or(self->audio.muteTarget());
+        self->pressedMuteTarget.reset();
+        self->audio.setMute(target);
+    }
 
     static gboolean close(GtkWidget*, GdkEvent*, gpointer data) {
         static_cast<App*>(data)->quit();
@@ -575,7 +583,11 @@ private:
         auto& self = *static_cast<App*>(data);
         if (event->button == GDK_BUTTON_SECONDARY) {
             gtk_menu_popup_at_pointer(GTK_MENU(self.menu()), reinterpret_cast<const GdkEvent*>(event));
-        } else if (widget == self.drawing && event->button == GDK_BUTTON_PRIMARY && event->type == GDK_BUTTON_PRESS) {
+        } else if (event->button == GDK_BUTTON_PRIMARY && event->type == GDK_BUTTON_PRESS) {
+            if (widget == self.muteButton) {
+                prepareMute(&self);
+                return FALSE;
+            }
             gtk_window_begin_move_drag(GTK_WINDOW(self.window), event->button,
                                        static_cast<int>(event->x_root), static_cast<int>(event->y_root), event->time);
         } else return FALSE;
@@ -595,6 +607,7 @@ private:
     guint idleTimer = 0;
     bool idle = false;
     bool hovered = false;
+    std::optional<MuteTarget> pressedMuteTarget;
     AudioStatus status;
     std::string device;
     Audio audio;

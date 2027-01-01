@@ -293,6 +293,28 @@ wait_for 'a signal restores the idle bar to full opacity' has_alpha 255
 wait_for 'active segments are teal' has_pixel 86 17 '#00897d'
 has_indicator off
 
+pactl set-source-mute quiet_input 1
+xdotool mousemove --window "$window" 19 17 mousedown 1 sleep .1
+pactl set-default-source quiet_input
+wait_for 'a muted device becomes the default during a press' has_status 已静音
+xdotool mouseup 1 sleep .25
+source_muted tone_input no
+source_muted quiet_input yes
+has_status 已静音
+pactl set-default-source tone_input
+wait_for 'the original microphone is active again' has_status 有输入
+pactl set-source-mute quiet_input 0
+
+xdotool mousemove --window "$window" 19 17 mousedown 1 sleep .1
+pactl set-source-mute tone_input 1
+wait_for 'an external mute takes effect during a press' has_status 已静音
+xdotool mouseup 1 sleep .25
+source_muted tone_input yes
+source_muted quiet_input no
+has_status 已静音
+pactl set-source-mute tone_input 0
+wait_for 'the externally muted microphone is restored' has_status 有输入
+
 volume=$(pactl get-source-volume tone_input)
 click_microphone
 wait_for 'the microphone button mutes the default source' source_muted tone_input yes
