@@ -1,12 +1,16 @@
 #include "microphone.h"
+#include "usage.h"
 
-#include <audioclient.h>
+#include <audiopolicy.h>
 #include <endpointvolume.h>
 #include <mmdeviceapi.h>
 #include <mmreg.h>
 #include <propsys.h>
+#include <wrl/client.h>
 
 namespace {
+using Microsoft::WRL::ComPtr;
+
 constexpr ULONGLONG SafetyRefreshMs = 15000;
 constexpr ULONGLONG RetryMs = 1000;
 constexpr ULONGLONG PacketTimeoutMs = 900;
@@ -68,6 +72,28 @@ void release(T*& value) {
 template <class T>
 HRESULT activate(IMMDevice* device, T** value) {
     return device->Activate(__uuidof(T), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(value));
+}
+
+HRESULT createDeviceEnumerator(IMMDeviceEnumerator** enumerator) {
+    return CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(enumerator));
+}
+
+MicUsage endpointUsage(IMMDeviceCollection* devices, UINT index) {
+    ComPtr<IMMDevice> device;
+    ComPtr<IAudioSessionManager2> manager;
+    ComPtr<IAudioSessionEnumerator> sessions;
+    int count = 0;
+    if (FAILED(devices->Item(index, &device)) ||
+        FAILED(activate(device.Get(), manager.GetAddressOf())) ||
+        FAILED(manager->GetSessionEnumerator(&sessions)) ||
+        FAILED(sessions->GetCount(&count))) return MicUsage::Unknown;
+
+    return combinedUsage(count, [&](int i) {
+        ComPtr<IAudioSessionControl> control;
+        ComPtr<IAudioSessionControl2> session;
+        if (FAILED(sessions->GetSession(i, &control)) || FAILED(control.As(&session))) return MicUsage::Unknown;
+        return captureSessionUsage(*session.Get());
+    });
 }
 
 template <class T, int Center, unsigned Divisor>
@@ -154,6 +180,30 @@ InputState stateFor(HRESULT result) {
 }
 }
 
+MicUsage readMicUsage() {
+    ComPtr<IMMDeviceEnumerator> enumerator;
+    ComPtr<IMMDeviceCollection> devices;
+    UINT count = 0;
+    if (FAILED(createDeviceEnumerator(enumerator.GetAddressOf())) ||
+        FAILED(enumerator->EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE, &devices)) ||
+        FAILED(devices->GetCount(&count))) return MicUsage::Unknown;
+
+    return combinedUsage(count, [&](UINT i) { return endpointUsage(devices.Get(), i); });
+}
+
+HRESULT setDefaultMute(bool muted) {
+    ComPtr<IMMDeviceEnumerator> enumerator;
+    HRESULT result = createDeviceEnumerator(enumerator.GetAddressOf());
+    if (FAILED(result)) return result;
+    ComPtr<IMMDevice> device;
+    result = enumerator->GetDefaultAudioEndpoint(eCapture, eConsole, &device);
+    if (FAILED(result)) return result;
+    ComPtr<IAudioEndpointVolume> volume;
+    result = activate(device.Get(), volume.GetAddressOf());
+    if (FAILED(result)) return result;
+    return setEndpointMute(*volume.Get(), muted);
+}
+
 MicInput::~MicInput() {
     disconnect();
 }
@@ -208,8 +258,7 @@ HRESULT MicInput::openStream(IMMDevice* device) {
 
 HRESULT MicInput::refreshDevice() {
     if (!enumerator_) {
-        const HRESULT result = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_INPROC_SERVER,
-            IID_PPV_ARGS(&enumerator_));
+        const HRESULT result = createDeviceEnumerator(&enumerator_);
         if (FAILED(result)) return result;
         watchingDevice_ = SUCCEEDED(enumerator_->RegisterEndpointNotificationCallback(&events));
     }

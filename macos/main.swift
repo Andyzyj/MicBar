@@ -28,8 +28,8 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         for mode in TransparencyMode.allCases {
             let title: String
             switch mode {
-            case .automatic: title = "自动（无输入 3 秒后变淡）"
-            case .opaque: title = "0%（不透明）"
+            case .automatic: title = "自动（空闲 3 秒后变淡）"
+            case .opaque: title = "0%（原始玻璃效果）"
             default: title = "\(mode.rawValue)%"
             }
             let option = NSMenuItem(title: title, action: #selector(selectTransparency(_:)), keyEquivalent: "")
@@ -51,7 +51,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
             defer: false
         )
         panel.title = "MicBar"
-        panel.contentView = overlay
+        panel.contentView = overlay.makePanelContent()
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = true
@@ -70,7 +70,15 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         overlay.onClose = { [weak self] in self?.setMonitoring(false) }
+        overlay.onToggleMute = { [weak self] control in
+            guard let self, self.enabled else { return }
+            self.monitor.toggleMute(matching: control)
+        }
         overlay.onHoverChanged = { [weak self] in self?.applyTransparency() }
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self, selector: #selector(displayOptionsChanged(_:)),
+            name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil
+        )
 
         let button = statusItem.button
         button?.image = NSImage(systemSymbolName: "mic", accessibilityDescription: "MicBar")
@@ -101,6 +109,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
         enabled = false
         generation &+= 1
         idleDimmingTask?.cancel()
@@ -110,6 +119,11 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
     func menuWillOpen(_ menu: NSMenu) { refreshLoginItem() }
 
     @objc private func toggleOverlay() { setMonitoring(!enabled) }
+
+    @objc private func displayOptionsChanged(_ notification: Notification) {
+        overlay.needsDisplay = true
+        applyTransparency()
+    }
 
     @objc private func selectTransparency(_ sender: NSMenuItem) {
         guard let value = sender.representedObject as? String,
@@ -142,13 +156,13 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
             return
         }
 
-        update(Reading(status: .connecting), device: nil)
+        update(.connecting)
         applyTransparency()
         panel.setFrameOrigin(fittedOrigin(for: panel.frame.origin))
         panel.orderFrontRegardless()
-        monitor.start { [weak self] reading, device in
+        monitor.start { [weak self] state in
             guard let self, self.generation == currentGeneration else { return }
-            self.update(reading, device: device)
+            self.update(state)
         }
 
         if AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
@@ -156,23 +170,22 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         }
     }
 
-    private func update(_ reading: Reading, device: String?) {
-        overlay.update(reading)
-        updateTransparency(for: reading.status)
-        let status = reading.status.rawValue
-        let detail = device.map { "\($0) · \(status)" } ?? status
+    private func update(_ state: MonitorState) {
+        overlay.update(state)
+        updateTransparency(for: state)
+        let detail = state.detail
         let title = "默认输入 · \(detail)"
         if inputItem.title != title {
             inputItem.title = title
             statusItem.button?.toolTip = "MicBar · \(detail)"
             overlay.toolTip = title
         }
-        privacyItem.isHidden = reading.status != .denied
+        privacyItem.isHidden = state.reading.status != .denied
     }
 
-    private func updateTransparency(for status: MeterStatus) {
+    private func updateTransparency(for state: MonitorState) {
         let previousDeadline = transparency.quietDeadline
-        transparency.setStatus(status)
+        transparency.setInput(state)
         if transparency.quietDeadline != previousDeadline {
             scheduleIdleDimming()
             applyTransparency()
@@ -198,7 +211,8 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
 
     private func applyTransparency() {
         guard enabled else { return }
-        let opacity = CGFloat(transparency.opacity(hovering: overlay.isPointerOver))
+        let keepVisible = transparency.mode == .automatic && NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
+        let opacity = keepVisible ? 1 : CGFloat(transparency.opacity(hovering: overlay.isPointerOver))
         if panel.alphaValue != opacity { panel.alphaValue = opacity }
     }
 

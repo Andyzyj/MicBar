@@ -7,6 +7,14 @@ struct Snapshot {
     Reading reading;
     wchar_t device[160] = {};
     ULONGLONG updated = 0;
+    MicUsage usage = MicUsage::Unknown;
+    ULONGLONG usageUpdated = 0;
+
+    void expire(ULONGLONG now) {
+        constexpr ULONGLONG LifetimeMs = 2500;
+        if (updated && now - updated > LifetimeMs) reading = {Status::Unavailable};
+        if (now - usageUpdated > LifetimeMs) usage = MicUsage::Unknown;
+    }
 };
 
 class Monitor {
@@ -16,44 +24,53 @@ public:
 
     bool start(HWND owner) {
         window = owner;
-        worker = CreateThread(nullptr, 0, run, this, 0, nullptr);
-        return worker != nullptr;
+        worker = CreateThread(nullptr, 0, run<Source::Input>, this, 0, nullptr);
+        if (!worker) return false;
+        usageWorker = CreateThread(nullptr, 0, run<Source::Usage>, this, 0, nullptr);
+        return true;
     }
 
     void request(Mode next) {
+        const auto now = GetTickCount64();
         AcquireSRWLockExclusive(&lock);
         mode = next;
         ++generation;
         latest = {};
-        latest.updated = GetTickCount64();
+        latest.updated = now;
         ReleaseSRWLockExclusive(&lock);
-        WakeConditionVariable(&wake);
+        WakeAllConditionVariable(&wake);
     }
 
     Snapshot snapshot() {
         AcquireSRWLockShared(&lock);
         Snapshot value = latest;
         ReleaseSRWLockShared(&lock);
-        if (value.updated && GetTickCount64() - value.updated > 2500)
-            value.reading = {Status::Unavailable};
+        value.expire(GetTickCount64());
         return value;
     }
 
     void stop() {
         if (!worker) return;
         request(Mode::Quit);
-        WaitForSingleObject(worker, 2000);
+        const HANDLE workers[] = {worker, usageWorker};
+        WaitForMultipleObjects(usageWorker ? 2 : 1, workers, TRUE, 2000);
+        if (usageWorker) CloseHandle(usageWorker);
+        usageWorker = nullptr;
         CloseHandle(worker);
         worker = nullptr;
     }
 
 private:
+    enum class Source { Input, Usage };
+    static constexpr DWORD UsageCheckMs = 500;
+
+    template <Source source>
     static DWORD WINAPI run(void* context) {
-        static_cast<Monitor*>(context)->loop();
+        static_cast<Monitor*>(context)->loop(source);
         return 0;
     }
 
-    void loop() {
+    void loop(Source source) {
         for (;;) {
             AcquireSRWLockExclusive(&lock);
             while (mode == Mode::Off) SleepConditionVariableSRW(&wake, &lock, INFINITE, 0);
@@ -62,37 +79,54 @@ private:
             ReleaseSRWLockExclusive(&lock);
             if (done) return;
 
-            if (SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED))) {
-                listen(session);
-                CoUninitialize();
-            } else {
-                publish(session, {Status::Unavailable}, L"");
-            }
+            const bool ready = SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED));
+            if (source == Source::Usage) watchUsage(session, ready);
+            else listen(session, ready);
+            if (ready) CoUninitialize();
         }
     }
 
-    void listen(unsigned session) {
+    void listen(unsigned session, bool ready) {
         MicInput input;
         Meter meter;
-        for (;;) {
-            const auto sample = input.read();
-            const auto reading = meter.update(sample, GetTickCount64());
-            if (!publish(session, reading, sample.device)) return;
-        }
+        do {
+            const auto sample = ready ? input.read() : InputSample{InputState::Unavailable, 0};
+            const auto now = GetTickCount64();
+            const auto reading = meter.update(sample, now);
+            if (!publish(session, Meter::delay(reading.status), [&] {
+                latest.updated = now;
+                const bool changed = latest.reading != reading || wcscmp(latest.device, sample.device) != 0;
+                if (changed) {
+                    latest.reading = reading;
+                    wcscpy_s(latest.device, sample.device);
+                }
+                return changed;
+            })) return;
+        } while (ready);
     }
 
-    bool publish(unsigned session, Reading reading, const wchar_t* device) {
+    void watchUsage(unsigned session, bool ready) {
+        do {
+            const auto now = GetTickCount64();
+            const auto usage = ready ? readMicUsage() : MicUsage::Unknown;
+            if (!publish(session, UsageCheckMs, [&] {
+                latest.usageUpdated = now;
+                const bool changed = latest.usage != usage;
+                latest.usage = usage;
+                return changed;
+            })) return;
+        } while (ready);
+    }
+
+    template <class Update>
+    bool publish(unsigned session, DWORD delay, Update update) {
         AcquireSRWLockExclusive(&lock);
-        if (session == generation) {
-            const bool changed = latest.reading != reading || wcscmp(latest.device, device) != 0;
-            latest.updated = GetTickCount64();
-            if (changed) {
-                latest.reading = reading;
-                wcscpy_s(latest.device, device);
-                PostMessageW(window, Changed, 0, 0);
-            }
-            SleepConditionVariableSRW(&wake, &lock, Meter::delay(reading.status), 0);
+        if (session == generation && update()) {
+            ReleaseSRWLockExclusive(&lock);
+            PostMessageW(window, Changed, 0, 0);
+            AcquireSRWLockExclusive(&lock);
         }
+        if (session == generation) SleepConditionVariableSRW(&wake, &lock, delay, 0);
         const bool keep = session == generation;
         ReleaseSRWLockExclusive(&lock);
         return keep;
@@ -101,6 +135,7 @@ private:
     SRWLOCK lock = SRWLOCK_INIT;
     CONDITION_VARIABLE wake = CONDITION_VARIABLE_INIT;
     HANDLE worker = nullptr;
+    HANDLE usageWorker = nullptr;
     HWND window = nullptr;
     Mode mode = Mode::Off;
     unsigned generation = 0;

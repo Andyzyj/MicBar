@@ -25,6 +25,11 @@ State errorState(pa_context* context) {
         default: return State::Unavailable;
     }
 }
+
+bool isMicrophone(const pa_source_info& source) {
+    return source.monitor_of_sink == PA_INVALID_INDEX &&
+           (!source.active_port || source.active_port->available != PA_PORT_AVAILABLE_NO);
+}
 }
 
 Audio::Audio(Publish publish, void* receiver) : publish(publish), receiver(receiver) {}
@@ -66,6 +71,13 @@ void Audio::connect() {
 
 void Audio::disconnect() {
     closeStream();
+    if (usage.operation) {
+        pa_operation_cancel(usage.operation);
+        pa_operation_unref(usage.operation);
+    }
+    usage = {};
+    watchingUsage = false;
+    otherAppActive = false;
     if (context) {
         pa_context_set_state_callback(context, nullptr, nullptr);
         pa_context_set_subscribe_callback(context, nullptr, nullptr);
@@ -75,6 +87,8 @@ void Audio::disconnect() {
     }
     source = {};
     candidate = {};
+    muteRequest = {};
+    muteErrorUntil = 0;
     refreshPending = false;
     queryDeadline = 0;
     connectDeadline = 0;
@@ -89,6 +103,16 @@ void Audio::retry(State state) {
 gboolean Audio::maintain(gpointer data) {
     auto& self = *static_cast<Audio*>(data);
     const gint64 now = g_get_monotonic_time();
+    if (self.muteErrorUntil && now >= self.muteErrorUntil) {
+        self.muteErrorUntil = 0;
+        self.report(self.lastReading);
+    }
+    if (self.usage.operation && now >= self.usage.deadline) {
+        pa_operation_cancel(self.usage.operation);
+        self.usage.pending = false;
+        self.finishUsage(false);
+        self.refreshUsage();
+    }
     if (!self.context) {
         if (now >= self.nextConnect) self.connect();
     } else if ((self.connectDeadline && now >= self.connectDeadline) ||
@@ -114,9 +138,7 @@ void Audio::contextChanged(pa_context* context, void* data) {
     switch (pa_context_get_state(context)) {
         case PA_CONTEXT_READY: {
             pa_context_set_subscribe_callback(context, serverEvent, &self);
-            const auto events = static_cast<pa_subscription_mask_t>(PA_SUBSCRIPTION_MASK_SERVER | PA_SUBSCRIPTION_MASK_SOURCE);
-            if (auto* op = pa_context_subscribe(context, events, subscriptionReady, &self)) pa_operation_unref(op);
-            else self.retry(errorState(context));
+            self.subscribe(true);
             break;
         }
         case PA_CONTEXT_FAILED:
@@ -127,11 +149,22 @@ void Audio::contextChanged(pa_context* context, void* data) {
     }
 }
 
+void Audio::subscribe(bool watchUsage) {
+    watchingUsage = watchUsage;
+    const auto events = static_cast<pa_subscription_mask_t>(PA_SUBSCRIPTION_MASK_SERVER | PA_SUBSCRIPTION_MASK_SOURCE |
+        (watchUsage ? PA_SUBSCRIPTION_MASK_SOURCE_OUTPUT : PA_SUBSCRIPTION_MASK_NULL));
+    if (auto* op = pa_context_subscribe(context, events, subscriptionReady, this)) pa_operation_unref(op);
+    else subscriptionReady(context, 0, this);
+}
+
 void Audio::subscriptionReady(pa_context* context, int success, void* data) {
     auto& self = *static_cast<Audio*>(data);
     if (success) {
         self.connectDeadline = 0;
+        self.refreshUsage();
         self.refresh();
+    } else if (self.watchingUsage) {
+        self.subscribe(false);
     } else {
         self.retry(errorState(context));
     }
@@ -141,12 +174,64 @@ void Audio::serverEvent(pa_context*, pa_subscription_event_type_t event, uint32_
     auto& self = *static_cast<Audio*>(data);
     const int facility = event & PA_SUBSCRIPTION_EVENT_FACILITY_MASK;
     const int change = event & PA_SUBSCRIPTION_EVENT_TYPE_MASK;
+    self.refreshUsage();
     if (facility != PA_SUBSCRIPTION_EVENT_SERVER && (facility != PA_SUBSCRIPTION_EVENT_SOURCE ||
         (index != self.source.index && change == PA_SUBSCRIPTION_EVENT_CHANGE))) return;
 
     self.meter = {};
     if (self.lastReading.segments) self.report({State::Silent});
     self.refresh();
+}
+
+void Audio::refreshUsage() {
+    if (!watchingUsage) return;
+    if (usage.operation) {
+        usage.pending = true;
+        return;
+    }
+    usage.deadline = g_get_monotonic_time() + 5 * Second;
+    usage.operation = pa_context_get_source_output_info_list(context, recordingInfo, this);
+    if (!usage.operation) finishUsage(false);
+}
+
+void Audio::recordingInfo(pa_context* context, const pa_source_output_info* info, int end, void* data) {
+    auto& self = *static_cast<Audio*>(data);
+    auto& usage = self.usage;
+    if (!end) {
+        const auto ownClient = pa_context_get_index(context);
+        if (ownClient != PA_INVALID_INDEX && info->client != PA_INVALID_INDEX && info->client != ownClient &&
+            !info->corked && info->source != PA_INVALID_INDEX) usage.sources.push_back(info->source);
+        return;
+    }
+    if (end > 0 && !usage.pending && !usage.sources.empty()) {
+        pa_operation_unref(usage.operation);
+        usage.operation = pa_context_get_source_info_list(context, recordingSource, &self);
+        if (usage.operation) return;
+    }
+    self.finishUsage(false);
+}
+
+void Audio::recordingSource(pa_context*, const pa_source_info* info, int end, void* data) {
+    auto& self = *static_cast<Audio*>(data);
+    auto& usage = self.usage;
+    if (end) {
+        self.finishUsage(end > 0 && usage.active);
+    } else if (info->state == PA_SOURCE_RUNNING && isMicrophone(*info) &&
+               std::find(usage.sources.begin(), usage.sources.end(), info->index) != usage.sources.end()) {
+        usage.active = true;
+    }
+}
+
+void Audio::finishUsage(bool active) {
+    if (usage.operation) pa_operation_unref(usage.operation);
+    const bool pending = usage.pending;
+    usage = {};
+    if (pending) {
+        refreshUsage();
+    } else if (otherAppActive != active) {
+        otherAppActive = active;
+        report(lastReading);
+    }
 }
 
 void Audio::refresh() {
@@ -181,8 +266,7 @@ void Audio::sourceInfo(pa_context* context, const pa_source_info* info, int end,
     source.description = info->description ? info->description : info->name;
     source.channels = info->channel_map;
     source.index = info->index;
-    if (info->monitor_of_sink != PA_INVALID_INDEX ||
-        (info->active_port && info->active_port->available == PA_PORT_AVAILABLE_NO)) {
+    if (!isMicrophone(*info)) {
         source.state = State::Missing;
     } else if (info->mute) {
         source.state = State::Muted;
@@ -193,13 +277,53 @@ void Audio::sourceInfo(pa_context* context, const pa_source_info* info, int end,
     }
 }
 
+MuteControl Audio::muteControl() const {
+    if (source.state == State::Missing) return MuteControl::Unavailable;
+    if (muteRequest.index != PA_INVALID_INDEX) return MuteControl::Pending;
+    if (muteErrorUntil) return MuteControl::Failed;
+    return source.state == State::Muted ? MuteControl::Unmute : MuteControl::Mute;
+}
+
+void Audio::toggleMute() {
+    if (source.state == State::Missing || muteRequest.index != PA_INVALID_INDEX) return;
+    muteErrorUntil = 0;
+    muteRequest = {source.index, source.state != State::Muted};
+    report(lastReading);
+    refresh();
+}
+
+void Audio::muteCompleted(pa_context*, int, void* data) {
+    auto& self = *static_cast<Audio*>(data);
+    self.queryDeadline = 0;
+    self.refreshPending = false;
+    self.refresh();
+}
+
 void Audio::selectSource() {
     queryDeadline = 0;
     if (std::exchange(refreshPending, false)) {
         refresh();
         return;
     }
-    if (source.index != candidate.index || source.name != candidate.name ||
+    const bool switched = source.index != candidate.index || source.name != candidate.name;
+    if (switched) muteErrorUntil = 0;
+    if (muteRequest.index != PA_INVALID_INDEX) {
+        const bool sameMic = !switched && candidate.index == muteRequest.index && candidate.state != State::Missing;
+        const bool atTarget = (candidate.state == State::Muted) == muteRequest.muted;
+        if (sameMic && !atTarget && !muteRequest.sent) {
+            muteRequest.sent = true;
+            queryDeadline = g_get_monotonic_time() + 5 * Second;
+            if (auto* op = pa_context_set_source_mute_by_index(context, muteRequest.index, muteRequest.muted,
+                                                               muteCompleted, this)) {
+                pa_operation_unref(op);
+                return;
+            }
+            queryDeadline = 0;
+        }
+        if (!sameMic || !atTarget) muteErrorUntil = g_get_monotonic_time() + 2 * Second;
+        muteRequest = {};
+    }
+    if (switched ||
         candidate.state != State::Connecting || !pa_channel_map_equal(&source.channels, &candidate.channels)) closeStream();
     source = std::move(candidate);
     if (source.state != State::Connecting) report({source.state});
@@ -289,5 +413,5 @@ void Audio::capture(pa_stream* stream, size_t, void* data) {
 
 void Audio::report(Reading reading) {
     lastReading = reading;
-    publish(receiver, reading, source.description);
+    publish(receiver, {reading, otherAppActive, muteControl()}, source.description);
 }

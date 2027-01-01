@@ -8,6 +8,18 @@ struct IAudioClient;
 struct IAudioCaptureClient;
 struct IAudioEndpointVolume;
 
+enum class MicUsage { Unknown, Idle, InUse };
+MicUsage readMicUsage();
+HRESULT setDefaultMute(bool muted);
+
+template <class Volume>
+HRESULT setEndpointMute(Volume& volume, bool muted) {
+    BOOL current = FALSE;
+    const HRESULT result = volume.GetMute(&current);
+    if (FAILED(result) || (current != FALSE) == muted) return result;
+    return volume.SetMute(muted ? TRUE : FALSE, nullptr);
+}
+
 enum class InputState { Connecting, Live, Muted, ZeroVolume, Missing, Denied, Busy, Unavailable };
 
 struct InputSample {

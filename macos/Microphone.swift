@@ -27,7 +27,65 @@ private func audioUInt32(
     )
     var result: UInt32 = 0
     var size = UInt32(MemoryLayout.size(ofValue: result))
-    return AudioObjectGetPropertyData(id, &address, 0, nil, &size, &result) == noErr ? result : nil
+    guard AudioObjectGetPropertyData(id, &address, 0, nil, &size, &result) == noErr,
+          size == MemoryLayout<UInt32>.size else { return nil }
+    return result
+}
+
+private var inputMuteAddress: AudioObjectPropertyAddress {
+    AudioObjectPropertyAddress(
+        mSelector: kAudioDevicePropertyMute,
+        mScope: kAudioDevicePropertyScopeInput,
+        mElement: kAudioObjectPropertyElementMain
+    )
+}
+
+private func muteControl(for device: AudioDeviceID) -> MuteControl {
+    var address = inputMuteAddress
+    guard AudioObjectHasProperty(device, &address) else { return .unsupported(muted: false) }
+    guard let value = audioUInt32(device, address.mSelector, scope: address.mScope) else { return .unavailable }
+    var writable: DarwinBoolean = false
+    guard AudioObjectIsPropertySettable(device, &address, &writable) == noErr, writable.boolValue else {
+        return .unsupported(muted: value != 0)
+    }
+    return .writable(device: device, muted: value != 0)
+}
+
+private func setDeviceMute(_ device: AudioDeviceID, _ muted: Bool) -> Bool {
+    var address = inputMuteAddress
+    var value: UInt32 = muted ? 1 : 0
+    let size = UInt32(MemoryLayout.size(ofValue: value))
+    guard InputRoute.current == .device(device) else { return false }
+    return AudioObjectSetPropertyData(device, &address, 0, nil, size, &value) == noErr
+}
+
+private func otherInputActive() -> Bool {
+    #if LEGACY_COREAUDIO_SDK
+    return false
+    #else
+    guard #available(macOS 14.2, *) else { return false }
+    let system = AudioObjectID(kAudioObjectSystemObject)
+    var address = AudioObjectPropertyAddress(
+        mSelector: kAudioHardwarePropertyProcessObjectList,
+        mScope: kAudioObjectPropertyScopeGlobal,
+        mElement: kAudioObjectPropertyElementMain
+    )
+    let stride = UInt32(MemoryLayout<AudioObjectID>.stride)
+    var size: UInt32 = 0
+    guard AudioObjectHasProperty(system, &address),
+          AudioObjectGetPropertyDataSize(system, &address, 0, nil, &size) == noErr,
+          size > 0, size.isMultiple(of: stride) else { return false }
+
+    var objects = [AudioObjectID](repeating: 0, count: Int(size / stride))
+    guard AudioObjectGetPropertyData(system, &address, 0, nil, &size, &objects) == noErr,
+          size.isMultiple(of: stride), size / stride <= objects.count else { return false }
+    return hasOtherInput(
+        among: objects.prefix(Int(size / stride)),
+        excluding: ProcessInfo.processInfo.processIdentifier,
+        runningInput: { audioUInt32($0, kAudioProcessPropertyIsRunningInput) },
+        processID: { audioUInt32($0, kAudioProcessPropertyPID) }
+    )
+    #endif
 }
 
 private func audioString(_ id: AudioDeviceID, _ selector: AudioObjectPropertySelector) -> CFString? {
@@ -160,18 +218,18 @@ private final class AudioCapture {
 }
 
 final class MicrophoneMonitor {
-    typealias Update = (Reading, String?) -> Void
+    typealias Update = (MonitorState) -> Void
 
     private let worker = DispatchQueue(label: "MicBar.Monitor", qos: .userInitiated)
     private var timer: DispatchSourceTimer?
     private var onUpdate: Update?
-    private var lastReading: Reading?
-    private var lastName: String?
+    private var lastState: MonitorState?
     private var route: InputRoute?
     private var deviceName: String?
     private var capture: AudioCapture?
     private var captureStartedAt = 0.0
-    private var isMuted = false
+    private var mute = InputMute()
+    private var muteListener: (device: AudioDeviceID, block: AudioObjectPropertyListenerBlock)?
     private var permission: AVAuthorizationStatus = .notDetermined
     private var nextProbe = 0.0
     private var nextRetry = 0.0
@@ -197,16 +255,44 @@ final class MicrophoneMonitor {
         }
     }
 
+    func toggleMute(matching displayed: MuteControl) {
+        worker.async {
+            guard self.timer != nil else { return }
+            let now = ProcessInfo.processInfo.systemUptime
+            self.refreshRoute(at: now)
+            self.mute.toggle(matching: displayed, at: now, write: setDeviceMute)
+            self.nextProbe = 0
+            self.poll()
+        }
+    }
+
+    private func listenForMute(on device: AudioDeviceID?) {
+        var address = inputMuteAddress
+        if let muteListener {
+            AudioObjectRemovePropertyListenerBlock(muteListener.device, &address, worker, muteListener.block)
+            self.muteListener = nil
+        }
+        guard let device, AudioObjectHasProperty(device, &address) else { return }
+        let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            guard let self, self.muteListener?.device == device else { return }
+            self.nextProbe = 0
+            self.poll()
+        }
+        if AudioObjectAddPropertyListenerBlock(device, &address, worker, block) == noErr {
+            muteListener = (device, block)
+        }
+    }
+
     private func reset() {
         timer?.cancel()
         timer = nil
         onUpdate = nil
-        lastReading = nil
-        lastName = nil
+        lastState = nil
         route = nil
         deviceName = nil
         permission = .notDetermined
-        isMuted = false
+        listenForMute(on: nil)
+        mute = InputMute()
         nextProbe = 0
         nextRetry = 0
         closeCapture()
@@ -219,10 +305,15 @@ final class MicrophoneMonitor {
     }
 
     private func poll() {
+        guard let timer else { return }
         let now = ProcessInfo.processInfo.systemUptime
+        let hasOtherInput: Bool
         if now >= nextProbe {
             nextProbe = now + 0.5
-            refreshRoute()
+            refreshRoute(at: now)
+            hasOtherInput = otherInputActive()
+        } else {
+            hasOtherInput = lastState?.otherInputActive ?? false
         }
         let reading = currentReading(at: now)
 
@@ -233,30 +324,44 @@ final class MicrophoneMonitor {
         case .quiet: delay = 90
         case .muted, .missing, .denied, .unavailable: delay = 250
         }
-        timer?.schedule(deadline: .now() + .milliseconds(delay), leeway: .milliseconds(delay / 8))
+        timer.schedule(deadline: .now() + .milliseconds(delay), leeway: .milliseconds(delay / 8))
 
-        guard reading != lastReading || deviceName != lastName, let onUpdate else { return }
-        lastReading = reading
-        lastName = deviceName
-        let name = deviceName
-        DispatchQueue.main.async { onUpdate(reading, name) }
+        let state = MonitorState(
+            reading: reading, deviceName: deviceName, otherInputActive: hasOtherInput,
+            muteControl: mute.control, muteNotice: mute.notice
+        )
+        guard state != lastState, let onUpdate else { return }
+        lastState = state
+        DispatchQueue.main.async { onUpdate(state) }
     }
 
-    private func refreshRoute() {
+    private func refreshRoute(at now: TimeInterval) {
         permission = AVCaptureDevice.authorizationStatus(for: .audio)
-        let nextRoute = permission == .authorized ? InputRoute.current : nil
+        let nextRoute = InputRoute.current
         if nextRoute != route {
             closeCapture()
             route = nextRoute
             deviceName = nil
-            isMuted = false
             nextRetry = 0
+            if case .device(let id) = nextRoute {
+                listenForMute(on: id)
+            } else {
+                listenForMute(on: nil)
+            }
         }
-        guard case .device(let id) = route else { return }
+        guard case .device(let id) = route else {
+            mute.observe(.unavailable, at: now)
+            return
+        }
+        mute.observe(muteControl(for: id), at: now)
+        guard permission == .authorized else {
+            if capture != nil { closeCapture() }
+            deviceName = nil
+            return
+        }
         if deviceName == nil, let name = audioString(id, kAudioObjectPropertyName) {
             deviceName = name as String
         }
-        isMuted = audioUInt32(id, kAudioDevicePropertyMute, scope: kAudioDevicePropertyScopeInput) == 1
     }
 
     private func currentReading(at now: TimeInterval) -> Reading {
@@ -269,7 +374,7 @@ final class MicrophoneMonitor {
         guard case .device(let id) = route else {
             return Reading(status: route == .missing ? .missing : .unavailable)
         }
-        if isMuted {
+        if mute.control.isMuted {
             if capture != nil { closeCapture() }
             nextRetry = 0
             return Reading(status: .muted)

@@ -11,8 +11,8 @@ constexpr Transparency savedTransparency(DWORD value) {
 
 class OverlayFade {
 public:
-    BYTE update(Transparency mode, Status status, bool hover, ULONGLONG now) {
-        if (mode != Transparency::Automatic || status != Status::Silent) {
+    BYTE update(Transparency mode, Status status, MicUsage usage, bool hover, ULONGLONG now) {
+        if (mode != Transparency::Automatic || status != Status::Silent || usage == MicUsage::InUse) {
             dimAt = 0;
             switch (mode) {
                 case Transparency::Quarter: return 191;

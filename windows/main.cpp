@@ -3,12 +3,14 @@
 #include <shellapi.h>
 #include <wtsapi32.h>
 #include <strsafe.h>
+#include "backdrop.h"
 #include "monitor.h"
 #include "strip.h"
 #include "transparency.h"
 
 namespace {
 constexpr wchar_t WindowClass[] = L"MicBar.Overlay";
+constexpr wchar_t MicButtonClass[] = L"MicBar.Microphone";
 constexpr wchar_t InstanceMutex[] = L"Local\\MicBar.Overlay";
 constexpr wchar_t Name[] = L"MicBar";
 constexpr wchar_t Settings[] = L"Software\\MicBar\\Overlay";
@@ -21,15 +23,15 @@ constexpr UINT ShowBar = WM_APP + 3;
 constexpr int Hotkey = 1;
 constexpr UINT CheckTimer = 1;
 constexpr UINT FadeTimer = 2;
-enum Command { Toggle = 100, Reset, PassThrough, AutoRun, OpenSound, Exit, TransparencyBase };
+enum Command { Toggle = 100, Mute, Unmute, Reset, PassThrough, AutoRun, OpenSound, Exit, TransparencyBase };
 struct TransparencyChoice {
     Transparency mode;
     const wchar_t* english;
     const wchar_t* chinese;
 };
 constexpr TransparencyChoice transparencyChoices[] = {
-    {Transparency::Automatic, L"Auto (dim after 3 s of silence)", L"自动（无输入 3 秒后变淡）"},
-    {Transparency::Opaque, L"0% (opaque)", L"0%（不透明）"},
+    {Transparency::Automatic, L"Auto (dim after 3 s of inactivity)", L"自动（空闲 3 秒后变淡）"},
+    {Transparency::Opaque, L"0% (original glass)", L"0%（原始玻璃效果）"},
     {Transparency::Quarter, L"25%", L"25%"},
     {Transparency::Half, L"50%", L"50%"},
     {Transparency::ThreeQuarters, L"75%", L"75%"}
@@ -37,19 +39,37 @@ constexpr TransparencyChoice transparencyChoices[] = {
 
 Monitor monitor;
 Strip strip;
+Backdrop backdrop;
 HWND window;
+HWND micButton;
 NOTIFYICONDATAW tray = {};
 HICON activeIcon, inactiveIcon;
 UINT taskbarCreated;
 bool enabled = true;
 bool monitoring, hotkey, locked, suspended, passThrough;
-bool dragging, pressingClose, overBar, overClose, menuOpen;
+using Part = Strip::Part;
+Part pressed = Part::None;
+Part hovered = Part::None;
+bool menuOpen;
+bool muteOnRelease;
 Transparency transparency = Transparency::Opaque;
 OverlayFade fade;
 bool fadeTimerArmed;
 POINT dragOffset;
 Reading displayed;
+MicUsage usage = MicUsage::Unknown;
 wchar_t device[160];
+
+const wchar_t* usageDescription(MicUsage value) {
+    switch (value) {
+        case MicUsage::InUse:
+            return localized(L"Another app is using a microphone", L"其他应用正在使用麦克风");
+        case MicUsage::Idle:
+            return localized(L"No other microphone use detected", L"未检测到其他应用使用麦克风");
+        default:
+            return localized(L"Other microphone use unknown", L"无法判断其他应用是否在使用麦克风");
+    }
+}
 
 bool startupCommand(wchar_t (&command)[StartupCommandSize]) {
     wchar_t path[StartupCommandSize];
@@ -93,11 +113,25 @@ void updateTray(bool add) {
     Shell_NotifyIconW(add ? NIM_ADD : NIM_MODIFY, &tray);
 }
 
+void placeMicButton() {
+    if (!micButton) return;
+    if (!passThrough || !monitoring || !IsWindowVisible(window)) {
+        ShowWindow(micButton, SW_HIDE);
+        return;
+    }
+    const auto bounds = strip.micButton();
+    POINT point{bounds.left, bounds.top};
+    ClientToScreen(window, &point);
+    SetWindowPos(micButton, HWND_TOPMOST, point.x, point.y, bounds.right - bounds.left,
+                 bounds.bottom - bounds.top, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+}
+
 void setPassThrough(bool on) {
     passThrough = on;
     const auto style = GetWindowLongPtrW(window, GWL_EXSTYLE);
     SetWindowLongPtrW(window, GWL_EXSTYLE, on ? style | WS_EX_TRANSPARENT : style & ~WS_EX_TRANSPARENT);
-    overBar = overClose = false;
+    hovered = Part::None;
+    placeMicButton();
 }
 
 void savePosition() {
@@ -141,29 +175,31 @@ void cancelFadeTimer() {
 void refresh() {
     if (!monitoring) return;
     const auto value = monitor.snapshot();
-    if (displayed.status != value.reading.status || wcscmp(device, value.device)) {
+    if (displayed.status != value.reading.status || usage != value.usage || wcscmp(device, value.device)) {
         StringCchCopyW(device, ARRAYSIZE(device), value.device);
-        wchar_t title[240];
-        StringCchPrintfW(title, ARRAYSIZE(title), L"%s · %s · %s", Name, label(value.reading.status),
-                         *device ? device : localized(L"System default input", L"系统默认输入"));
+        usage = value.usage;
+        wchar_t title[256];
+        StringCchPrintfW(title, ARRAYSIZE(title), L"%s · %s · %s · %s", Name, label(value.reading.status),
+                         *device ? device : localized(L"System default input", L"系统默认输入"), usageDescription(usage));
         SetWindowTextW(window, title);
     }
     displayed = value.reading;
     const auto now = GetTickCount64();
-    const BYTE alpha = fade.update(transparency, displayed.status, overBar, now);
+    const BYTE alpha = fade.update(transparency, displayed.status, usage, hovered != Part::None, now);
     const auto deadline = fade.deadline(now);
     if (!deadline) cancelFadeTimer();
     else if (!fadeTimerArmed)
         fadeTimerArmed = SetTimer(window, FadeTimer, static_cast<UINT>(deadline - now), nullptr) != 0;
-    strip.show(window, displayed, overClose, alpha);
+    strip.show(window, displayed, usage, hovered, alpha);
+    backdrop.updateVisibilityForBarOpacity(window, alpha);
 }
 
 void restoreTopmost() {
-    if (!monitoring || menuOpen || dragging || pressingClose) return;
+    if (!monitoring || menuOpen || pressed != Part::None) return;
     RECT bounds;
     if (!GetWindowRect(window, &bounds)) return;
     for (HWND above = GetWindow(window, GW_HWNDPREV); above && above != window; above = GetWindow(above, GW_HWNDPREV)) {
-        if (!IsWindowVisible(above) || IsIconic(above)) continue;
+        if (above == micButton || !IsWindowVisible(above) || IsIconic(above)) continue;
         RECT other, overlap;
         if (!GetWindowRect(above, &other) || !IntersectRect(&overlap, &bounds, &other)) continue;
         wchar_t type[32];
@@ -189,9 +225,11 @@ void synchronize() {
         cancelFadeTimer();
         fade = {};
         ShowWindow(window, SW_HIDE);
-        overBar = overClose = false;
+        if (pressed != Part::None) ReleaseCapture();
+        hovered = pressed = Part::None;
         SetWindowTextW(window, Name);
         displayed = {};
+        usage = MicUsage::Unknown;
         *device = 0;
     }
 }
@@ -200,6 +238,30 @@ void setEnabled(bool on) {
     enabled = on;
     synchronize();
     updateTray(false);
+}
+
+bool canChangeMute() {
+    switch (displayed.status) {
+        case Status::Active:
+        case Status::Silent:
+        case Status::Weak:
+        case Status::Muted:
+        case Status::ZeroVolume: return monitoring;
+        default: return false;
+    }
+}
+
+void changeMute(bool muted) {
+    if (!monitoring) return;
+    HRESULT result = E_FAIL;
+    if (canChangeMute() && SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED))) {
+        result = setDefaultMute(muted);
+        CoUninitialize();
+    }
+    if (FAILED(result)) {
+        MessageBoxW(window, localized(L"Could not change the default microphone's mute setting. Check system sound settings.",
+                                     L"未能更改默认麦克风的静音状态，请检查系统声音设置。"), Name, MB_ICONWARNING);
+    }
 }
 
 void execute(UINT command) {
@@ -218,6 +280,8 @@ void execute(UINT command) {
     }
     switch (command) {
         case Toggle: setEnabled(!enabled); break;
+        case Mute: changeMute(true); break;
+        case Unmute: changeMute(false); break;
         case Reset:
             position(true);
             savePosition();
@@ -262,12 +326,18 @@ void menu(POINT point) {
                      *device ? device : label(displayed.status));
     if (monitoring) {
         AppendMenuW(popup, MF_GRAYED, 0, title);
+        AppendMenuW(popup, MF_GRAYED, 0, usageDescription(usage));
         AppendMenuW(popup, MF_SEPARATOR, 0, nullptr);
+        const bool muted = displayed.status == Status::Muted;
+        AppendMenuW(popup, canChangeMute() ? MF_STRING : MF_GRAYED, muted ? Unmute : Mute,
+                    muted ? localized(L"Unmute default microphone", L"取消默认麦克风静音")
+                          : localized(L"Mute default microphone", L"将默认麦克风静音"));
     }
     StringCchPrintfW(title, ARRAYSIZE(title), L"%s%s", toggle, hotkey ? L"\tCtrl+Alt+Shift+M" : L"");
     AppendMenuW(popup, MF_STRING, Toggle, title);
     addTransparencyMenu(popup);
-    AppendMenuW(popup, passThrough ? MF_CHECKED : 0, PassThrough, localized(L"Click-through", L"鼠标穿透"));
+    AppendMenuW(popup, passThrough ? MF_CHECKED : 0, PassThrough,
+                localized(L"Click-through except mic button", L"鼠标穿透（麦克风按钮除外）"));
     AppendMenuW(popup, MF_STRING, Reset, localized(L"Move to top of primary screen", L"移回主屏顶部"));
     AppendMenuW(popup, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(popup, startupEnabled() ? MF_CHECKED : 0, AutoRun, localized(L"Start at sign-in", L"开机自启"));
@@ -284,11 +354,10 @@ void menu(POINT point) {
     execute(selected);
 }
 
-bool onClose(LPARAM mouse) {
-    RECT client;
-    GetClientRect(window, &client);
-    return GET_X_LPARAM(mouse) >= strip.px(Strip::CloseStart) &&
-           PtInRect(&client, {GET_X_LPARAM(mouse), GET_Y_LPARAM(mouse)});
+Part partAt(HWND hwnd, LPARAM mouse) {
+    POINT point{GET_X_LPARAM(mouse), GET_Y_LPARAM(mouse)};
+    if (hwnd == micButton) MapWindowPoints(hwnd, window, &point, 1);
+    return strip.partAt(point);
 }
 
 void moveBar() {
@@ -300,52 +369,67 @@ void moveBar() {
     place({point.x - dragOffset.x, point.y - dragOffset.y}, info.rcWork);
 }
 
-LRESULT CALLBACK dispatch(HWND hwnd, UINT message, WPARAM w, LPARAM l) {
+LRESULT CALLBACK pointerEvents(HWND hwnd, UINT message, WPARAM w, LPARAM l) {
     switch (message) {
         case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
         case WM_LBUTTONDOWN:
-            pressingClose = onClose(l);
-            dragging = !pressingClose;
+            pressed = partAt(hwnd, l);
+            muteOnRelease = displayed.status != Status::Muted;
             dragOffset = {GET_X_LPARAM(l), GET_Y_LPARAM(l)};
             SetCapture(hwnd);
             return 0;
         case WM_MOUSEMOVE: {
-            if (dragging) {
+            if (pressed == Part::Body) {
                 moveBar();
                 return 0;
             }
-            const bool entered = !overBar;
-            if (entered) {
+            if (hovered == Part::None) {
                 TRACKMOUSEEVENT event = {sizeof(event), TME_LEAVE, hwnd, 0};
-                overBar = TrackMouseEvent(&event) != FALSE;
+                TrackMouseEvent(&event);
             }
-            const bool hover = onClose(l);
-            if (overClose != hover || (entered && transparency == Transparency::Automatic)) {
-                overClose = hover;
+            const auto hover = partAt(hwnd, l);
+            if (hovered != hover) {
+                hovered = hover;
                 refresh();
             }
-            SetCursor(LoadCursorW(nullptr, hover ? IDC_HAND : IDC_SIZEALL));
+            SetCursor(LoadCursorW(nullptr, hover == Part::Body ? IDC_SIZEALL : IDC_HAND));
             return 0;
         }
         case WM_MOUSELEAVE:
-            overBar = overClose = false;
+            hovered = Part::None;
             refresh();
             return 0;
         case WM_LBUTTONUP: {
-            const bool close = pressingClose && onClose(l);
-            if (dragging) savePosition();
+            const auto action = pressed == partAt(hwnd, l) ? pressed : Part::None;
+            if (pressed == Part::Body) savePosition();
             ReleaseCapture();
-            if (close) setEnabled(false);
+            if (action == Part::Close) setEnabled(false);
+            if (action == Part::Microphone) changeMute(muteOnRelease);
             return 0;
         }
         case WM_CAPTURECHANGED:
-            dragging = pressingClose = false;
+            pressed = Part::None;
             return 0;
         case WM_RBUTTONUP: {
             POINT point;
             GetCursorPos(&point);
             menu(point);
             return 0;
+        }
+    }
+    return DefWindowProcW(hwnd, message, w, l);
+}
+
+LRESULT CALLBACK dispatch(HWND hwnd, UINT message, WPARAM w, LPARAM l) {
+    switch (message) {
+        case WM_WINDOWPOSCHANGED: {
+            const auto flags = reinterpret_cast<const WINDOWPOS*>(l)->flags;
+            constexpr UINT unchanged = SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER;
+            if (window && ((flags & unchanged) != unchanged || (flags & (SWP_SHOWWINDOW | SWP_HIDEWINDOW)))) {
+                placeMicButton();
+                backdrop.place(window);
+            }
+            break;
         }
         case WM_HOTKEY: if (w == Hotkey) execute(Toggle); return 0;
         case TrayEvent:
@@ -374,9 +458,19 @@ LRESULT CALLBACK dispatch(HWND hwnd, UINT message, WPARAM w, LPARAM l) {
             }
             return 0;
         }
-        case WM_DISPLAYCHANGE:
+        case WM_DWMCOMPOSITIONCHANGED:
+            backdrop.configure();
+            backdrop.place(window);
+            break;
         case WM_SETTINGCHANGE:
-            if (monitoring && !dragging && (message == WM_DISPLAYCHANGE || w == SPI_SETWORKAREA)) position(false);
+            if (w == SPI_SETHIGHCONTRAST || (l && lstrcmpW(reinterpret_cast<LPCWSTR>(l), L"ImmersiveColorSet") == 0)) {
+                backdrop.configure();
+                backdrop.place(window);
+            }
+            if (w != SPI_SETWORKAREA) break;
+            [[fallthrough]];
+        case WM_DISPLAYCHANGE:
+            if (monitoring && pressed != Part::Body) position(false);
             break;
         case WM_WTSSESSION_CHANGE:
             if (w == WTS_SESSION_LOCK || w == WTS_SESSION_UNLOCK) {
@@ -392,6 +486,7 @@ LRESULT CALLBACK dispatch(HWND hwnd, UINT message, WPARAM w, LPARAM l) {
             return TRUE;
         case WM_CLOSE: DestroyWindow(hwnd); return 0;
         case WM_DESTROY:
+            backdrop.close();
             Shell_NotifyIconW(NIM_DELETE, &tray);
             if (hotkey) UnregisterHotKey(hwnd, Hotkey);
             WTSUnRegisterSessionNotification(hwnd);
@@ -400,7 +495,7 @@ LRESULT CALLBACK dispatch(HWND hwnd, UINT message, WPARAM w, LPARAM l) {
         default:
             if (taskbarCreated && message == taskbarCreated) updateTray(true);
     }
-    return DefWindowProcW(hwnd, message, w, l);
+    return pointerEvents(hwnd, message, w, l);
 }
 }
 
@@ -422,6 +517,16 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR arguments, int) {
                              WindowClass, Name, WS_POPUP, 0, 0, Strip::Width, Strip::Height,
                              nullptr, nullptr, instance, nullptr);
     if (!window || !strip.resize(GetDpiForWindow(window)) || !monitor.start(window)) return 1;
+    backdrop.configure();
+    wc.lpszClassName = MicButtonClass;
+    wc.lpfnWndProc = pointerEvents;
+    wc.hbrBackground = static_cast<HBRUSH>(GetStockObject(WHITE_BRUSH));
+    if (RegisterClassW(&wc)) {
+        micButton = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_NOACTIVATE, MicButtonClass,
+                                    localized(L"Toggle default microphone mute", L"切换默认麦克风静音"),
+                                    WS_POPUP, 0, 0, 0, 0, window, nullptr, instance, nullptr);
+        if (micButton) SetLayeredWindowAttributes(micButton, 0, 1, LWA_ALPHA);
+    }
     DWORD pass = 0, size = sizeof(pass);
     RegGetValueW(HKEY_CURRENT_USER, Settings, L"PassThrough", RRF_RT_REG_DWORD, nullptr, &pass, &size);
     setPassThrough(pass != 0);
