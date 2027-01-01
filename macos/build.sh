@@ -10,6 +10,7 @@ root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 src="$root/macos"
 dist="$root/dist"
 sdk=$(xcrun --sdk macosx --show-sdk-path)
+export SDKROOT="$sdk"
 swiftc=$(xcrun --sdk macosx --find swiftc)
 stage=$(mktemp -d "${TMPDIR:-/tmp}/micbar-build.XXXXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
@@ -44,6 +45,11 @@ for arch in arm64 x86_64; do
     "$swiftc" "${flags[@]}" -target "$arch-apple-macos13.0" -parse-as-library -whole-module-optimization \
         "${common[@]}" "$src/main.swift" "$src/Microphone.swift" "$src/Overlay.swift" \
         -o "$stage/MicBar-$arch"
+    linked_sdk=$(xcrun otool -l "$stage/MicBar-$arch" | awk '$1 == "cmd" { build = $2 == "LC_BUILD_VERSION" } build && $1 == "sdk" { print $2 }')
+    if [[ ${linked_sdk%%.*} != "$sdk_major" ]]; then
+        printf '%s\n' "$arch linked against SDK $linked_sdk, expected macOS $sdk_major." >&2
+        exit 1
+    fi
 done
 
 executable="$app/Contents/MacOS/MicBar"
