@@ -31,10 +31,12 @@ try {
     Push-Location -LiteralPath $buildDirectory
     try {
         if ($Arch -eq 'x64') {
-            & $compiler @compilerFlags /UNDEBUG /Fe:MicBar-checks.exe (Join-Path $PSScriptRoot 'tests.cpp') /link $machine
-            if ($LASTEXITCODE) { throw 'Cannot build MicBar tests' }
-            & .\MicBar-checks.exe
-            if ($LASTEXITCODE) { throw 'MicBar tests failed' }
+            foreach ($test in 'tests', 'usage_tests') {
+                & $compiler @compilerFlags /UNDEBUG "/Fe:$test.exe" (Join-Path $PSScriptRoot "$test.cpp") /link $machine
+                if ($LASTEXITCODE) { throw "Cannot build MicBar $test" }
+                & ".\$test.exe"
+                if ($LASTEXITCODE) { throw "MicBar $test failed" }
+            }
         }
 
         & $compiler @compilerFlags "/Fe:$outputName" (Join-Path $PSScriptRoot 'main.cpp') `

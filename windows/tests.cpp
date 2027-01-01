@@ -13,34 +13,44 @@ static void checkTransparency() {
         {Mode::Opaque, 255}, {Mode::Quarter, 191}, {Mode::Half, 128}, {Mode::ThreeQuarters, 64}
     };
     for (auto item : fixed) {
-        assert(fade.update(item.mode, Status::Silent, false, 0) == item.alpha);
-        assert(fade.update(item.mode, Status::Active, true, 5000) == item.alpha);
-        assert(fade.update(item.mode, Status::Silent, false, 10000) == item.alpha);
+        assert(fade.update(item.mode, Status::Silent, MicUsage::Idle, false, 0) == item.alpha);
+        assert(fade.update(item.mode, Status::Active, MicUsage::Idle, true, 5000) == item.alpha);
+        assert(fade.update(item.mode, Status::Silent, MicUsage::Idle, false, 10000) == item.alpha);
         assert(!fade.deadline(10000));
     }
     const auto automatic = Mode::Automatic;
-    assert(fade.update(automatic, Status::Silent, false, 10000) == 255);
+    assert(fade.update(automatic, Status::Silent, MicUsage::Idle, false, 10000) == 255);
     assert(fade.deadline(10000) == 13000);
-    assert(fade.update(automatic, Status::Silent, false, 12999) == 255);
-    assert(fade.update(automatic, Status::Silent, false, 13000) == 89);
+    assert(fade.update(automatic, Status::Silent, MicUsage::Idle, false, 12999) == 255);
+    assert(fade.update(automatic, Status::Silent, MicUsage::Idle, false, 13000) == 89);
     assert(!fade.deadline(13000));
-    assert(fade.update(automatic, Status::Silent, true, 13001) == 255);
-    assert(fade.update(automatic, Status::Silent, false, 13002) == 89);
+    assert(fade.update(automatic, Status::Silent, MicUsage::Idle, true, 13001) == 255);
+    assert(fade.update(automatic, Status::Silent, MicUsage::Idle, false, 13002) == 89);
     ULONGLONG now = 14000;
     const Status wake[] = {Status::Weak, Status::Active, Status::Muted, Status::ZeroVolume, Status::Missing,
                            Status::Connecting, Status::Denied, Status::Busy, Status::Unavailable};
     for (auto status : wake) {
-        assert(fade.update(automatic, status, false, now) == 255);
-        assert(fade.update(automatic, Status::Silent, false, now + 1) == 255);
-        assert(fade.update(automatic, Status::Silent, true, now + 3001) == 255);
-        assert(fade.update(automatic, Status::Silent, false, now + 3002) == 89);
+        assert(fade.update(automatic, status, MicUsage::Idle, false, now) == 255);
+        assert(fade.update(automatic, Status::Silent, MicUsage::Idle, false, now + 1) == 255);
+        assert(fade.update(automatic, Status::Silent, MicUsage::Idle, true, now + 3001) == 255);
+        assert(fade.update(automatic, Status::Silent, MicUsage::Idle, false, now + 3002) == 89);
         now += 4000;
     }
-    assert(fade.update(Mode::Half, Status::Silent, false, now) == 128);
-    assert(fade.update(automatic, Status::Silent, false, now + 1) == 255);
-    assert(fade.update(automatic, Status::Weak, false, now + 2800) == 255);
-    assert(fade.update(automatic, Status::Silent, false, now + 3001) == 255);
-    assert(fade.update(automatic, Status::Silent, false, now + 6001) == 89);
+    assert(fade.update(Mode::Half, Status::Silent, MicUsage::Idle, false, now) == 128);
+    assert(fade.update(automatic, Status::Silent, MicUsage::Idle, false, now + 1) == 255);
+    assert(fade.update(automatic, Status::Weak, MicUsage::Idle, false, now + 2800) == 255);
+    assert(fade.update(automatic, Status::Silent, MicUsage::Idle, false, now + 3001) == 255);
+    assert(fade.update(automatic, Status::Silent, MicUsage::Idle, false, now + 6001) == 89);
+    assert(fade.update(automatic, Status::Silent, MicUsage::InUse, false, now + 6002) == 255);
+    assert(!fade.deadline(now + 6002));
+    assert(fade.update(automatic, Status::Silent, MicUsage::InUse, false, now + 9500) == 255);
+    assert(fade.update(automatic, Status::Silent, MicUsage::Idle, false, now + 9600) == 255);
+    assert(fade.update(automatic, Status::Silent, MicUsage::Idle, false, now + 12599) == 255);
+    assert(fade.update(automatic, Status::Silent, MicUsage::Idle, false, now + 12600) == 89);
+    assert(fade.update(automatic, Status::Silent, MicUsage::InUse, false, now + 12601) == 255);
+    assert(fade.update(Mode::Half, Status::Silent, MicUsage::InUse, false, now + 12602) == 128);
+    assert(fade.update(automatic, Status::Silent, MicUsage::Unknown, false, now + 12603) == 255);
+    assert(fade.update(automatic, Status::Silent, MicUsage::Unknown, false, now + 15603) == 89);
     puts("Transparency checks passed.");
 }
 

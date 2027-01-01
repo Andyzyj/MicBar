@@ -15,7 +15,7 @@ enum TransparencyMode: String, CaseIterable {
 struct OverlayTransparency {
     private(set) var mode: TransparencyMode
     private(set) var quietDeadline: ContinuousClock.Instant?
-    private var isQuiet = false
+    private var isIdle = false
 
     init(mode: TransparencyMode) {
         self.mode = mode
@@ -24,20 +24,21 @@ struct OverlayTransparency {
     mutating func setMode(
         _ mode: TransparencyMode, at now: @autoclosure () -> ContinuousClock.Instant = ContinuousClock().now
     ) {
-        update(mode: mode, isQuiet: isQuiet, at: now)
+        update(mode: mode, isIdle: isIdle, at: now)
     }
 
-    mutating func setStatus(
-        _ status: MeterStatus, at now: @autoclosure () -> ContinuousClock.Instant = ContinuousClock().now
+    mutating func setInput(
+        _ state: MonitorState, at now: @autoclosure () -> ContinuousClock.Instant = ContinuousClock().now
     ) {
-        update(mode: mode, isQuiet: status == .quiet, at: now)
+        let idle = state.reading.status == .quiet && !state.otherInputActive && state.muteNotice == nil
+        update(mode: mode, isIdle: idle, at: now)
     }
 
-    private mutating func update(mode: TransparencyMode, isQuiet: Bool, at now: () -> ContinuousClock.Instant) {
-        guard mode != self.mode || isQuiet != self.isQuiet else { return }
+    private mutating func update(mode: TransparencyMode, isIdle: Bool, at now: () -> ContinuousClock.Instant) {
+        guard mode != self.mode || isIdle != self.isIdle else { return }
         self.mode = mode
-        self.isQuiet = isQuiet
-        quietDeadline = mode == .automatic && isQuiet ? now() + .seconds(3) : nil
+        self.isIdle = isIdle
+        quietDeadline = mode == .automatic && isIdle ? now() + .seconds(3) : nil
     }
 
     func opacity(
